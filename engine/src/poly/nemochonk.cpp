@@ -14,6 +14,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -21,7 +22,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include <cuda_runtime.h>
+#endif
 
 namespace strata::poly {
 
@@ -220,6 +226,12 @@ void Nemochonk::load_geometry() {
     }
     need(n_gdp_ > 0, "no GDP layers");
     need(n_layer_ == (int) mixer_of_.size(), "bad layer count");
+    if (draft_) {
+        mixer_of_.push_back(Mixer::kAttn);
+        ffn_of_.push_back(Ffn::kMoe);
+        ++n_attn_;
+        ++n_moe_;
+    }
     has_attn_ = n_attn_ > 0;
 
     const size_t gdp_conv_floats = (size_t) 3 * (size_t) gdp_channels_;
@@ -227,11 +239,18 @@ void Nemochonk::load_geometry() {
     rec_n_calc_ = (size_t) n_gdp_ * (gdp_conv_floats + gdp_state_floats);
 
     // Parallel slots: each sequence has its own state and KV/index caches (Engine binds them a row at a time).
-    if (split_ || !opt_.layer_split.empty()) throw std::runtime_error("nemochonk: --layer-split is not supported yet");
-    if (opt_.draft_model.size()) throw std::runtime_error("nemochonk: --draft-model is not supported yet");
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
-    opt_.window = 1;   // no repeated-text MTP/snapshot path in this first implementation
 #endif
+}
+
+size_t Nemochonk::recurrent_floats() const {
+    const size_t gdp_conv_floats = (size_t) 3 * (size_t) gdp_channels_;
+    const size_t gdp_state_floats = (size_t) gdp_heads_ * (size_t) gdp_v_dim_ * (size_t) gdp_dim_;
+    size_t card_gdp = 0;
+    for (int il = 0; il < n_layer_; ++il) {
+        if (runs(il) && mixer_of_[(size_t) il] == Mixer::kGdp) ++card_gdp;
+    }
+    return card_gdp * (gdp_conv_floats + gdp_state_floats);
 }
 
 void Nemochonk::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
@@ -244,6 +263,7 @@ void Nemochonk::load_layer(int il) {
     Block& B = blocks_[(size_t) il];
     B.mixer = mixer_of_[(size_t) il];
     B.ffn = ffn_of_[(size_t) il];
+    const bool is_draft = (il == n_layer_);
 
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) {
         return upload(tensor(il, n), blk(il, n), a, b, kF32);
@@ -252,17 +272,21 @@ void Nemochonk::load_layer(int il) {
         return upload(tensor(il, n), blk(il, n), a, b, kAnyMat);
     };
 
-    if (il == 0)
+    if (!next_ && !hc_head_read_.p)
         hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", kHc, 1, kF32);
     L.attn_norm = f32("attn_norm.weight", n_embd_);
-    B.hc_attn_read = f32("hc_attn_read.weight", kHc, 1);
-    B.hc_attn_write = f32("hc_attn_write.weight", kHc, 1);
-    B.hc_attn_mix = f32("hc_attn_mix.weight", kHc, kHc);
+    if (!is_draft) {
+        B.hc_attn_read = f32("hc_attn_read.weight", kHc, 1);
+        B.hc_attn_write = f32("hc_attn_write.weight", kHc, 1);
+        B.hc_attn_mix = f32("hc_attn_mix.weight", kHc, kHc);
+    }
     if (B.ffn != Ffn::kNone) {
         L.ffn_norm = f32("ffn_norm.weight", n_embd_);
-        B.hc_ffn_read = f32("hc_ffn_read.weight", kHc, 1);
-        B.hc_ffn_write = f32("hc_ffn_write.weight", kHc, 1);
-        B.hc_ffn_mix = f32("hc_ffn_mix.weight", kHc, kHc);
+        if (!is_draft) {
+            B.hc_ffn_read = f32("hc_ffn_read.weight", kHc, 1);
+            B.hc_ffn_write = f32("hc_ffn_write.weight", kHc, 1);
+            B.hc_ffn_mix = f32("hc_ffn_mix.weight", kHc, kHc);
+        }
     }
 
     if (B.mixer == Mixer::kGdp) {
@@ -299,7 +323,7 @@ void Nemochonk::load_layer(int il) {
         B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
     } else if (B.ffn == Ffn::kMoe) {
         B.ffn_pre_exp_norm = f32("ffn_pre_exp_norm.weight", n_embd_);
-        B.hc_moe_read = f32("hc_moe_read.weight", kHc, 1);
+        if (!is_draft) B.hc_moe_read = f32("hc_moe_read.weight", kHc, 1);
         B.routed_norm = f32("ffn_routed_norm.weight", latent_, 1);
         B.latent_down = mat("ffn_latent_down.weight", n_embd_, latent_);
         B.latent_up = mat("ffn_latent_up.weight", latent_, n_embd_);
@@ -340,7 +364,7 @@ void Nemochonk::alloc_caches() {
     size_t off = 0;
     for (size_t il = 0; il < blocks_.size(); ++il) {
         Block& B = blocks_[il];
-        if (mixer_of_[il] != Mixer::kGdp) continue;
+        if (!runs((int) il) || mixer_of_[il] != Mixer::kGdp) continue;
         const size_t conv_floats = (size_t) 3 * (size_t) gdp_channels_;
         const size_t state_floats = (size_t) gdp_heads_ * (size_t) gdp_v_dim_ * (size_t) gdp_dim_;
         B.state_off = off;
@@ -350,17 +374,68 @@ void Nemochonk::alloc_caches() {
         B.gdp_state = state_ + off;
         off += state_floats;
     }
-    if (off != rec_n_calc_) throw std::logic_error("nemochonk: state offsets disagree with recurrent_floats()");
+    if (off != recurrent_floats()) throw std::logic_error("nemochonk: state offsets disagree with recurrent_floats()");
 
     if (has_attn_) {
-        const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
-        const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
-        for (size_t il = 0; il < blocks_.size(); ++il) {
-            if (mixer_of_[il] != Mixer::kAttn) continue;
-            Block& B = blocks_[il];
-            B.k_cache = (uint16_t*) kv_alloc(kv_row, 1);
-            B.v_cache = (uint16_t*) kv_alloc(kv_row, 1);
-            B.idx_keys = (uint16_t*) kv_alloc(idx_row, 1);
+        if (basinkv_on()) {
+            int basin_idx = 0;
+            for (size_t il = 0; il < blocks_.size(); ++il) {
+                Block& B = blocks_[il];
+                if (runs((int) il) && B.mixer == Mixer::kAttn) B.basin_layer = basin_idx++;
+            }
+            if (basin_idx > 0 && basinkvs_.empty()) {
+                BasinKvConfig cfg;
+                cfg.n_layers = basin_idx;
+                cfg.n_head_q = n_head_attn_;
+                cfg.n_head_kv = n_kv_attn_;
+                cfg.head_dim = head_dim_;
+                cfg.rope_dim = 0;   // NemoChonk has no RoPE
+                cfg.block_size = 16;
+                basinkv_partition_window(opt_.basinkv_resident, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks,
+                                         cfg.local_blocks);
+                cfg.max_seq_len = opt_.max_context;
+                cfg.transfer_cap = opt_.basinkv_cap;
+                cfg.quest_alpha = opt_.basinkv_alpha;
+                cfg.sphere_beta = opt_.basinkv_beta;
+                cfg.index_mode = basinkv_parse_index_mode(opt_.basinkv_index);
+                cfg.host_quant = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+                cfg.hot_quant = BasinHotQuant::kF16;
+                cfg.external_scores = false;
+                cfg.summary_first_layer = 0;
+                cfg.device_id = device_;
+                const int n_seqs = std::max(1, opt_.batch + 1);
+                if (opt_.basinkv_pool_mib != 0)
+                    basin_store_ = BasinKvBlockStore::create(cfg, n_seqs, opt_.basinkv_pool_mib);
+                basinkvs_.resize((size_t) n_seqs);
+                for (int s = 0; s < n_seqs; ++s) {
+                    basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
+                    if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
+                    else basinkvs_[(size_t) s]->init(cfg);
+                    basinkvs_[(size_t) s]->set_seq_tag(s);
+                }
+                const size_t stage_elems = (size_t) basin_stage_rows_ * (size_t) n_kv_attn_ * (size_t) head_dim_;
+                basin_stage_k_ = (uint16_t*) dmalloc(stage_elems * sizeof(uint16_t), "nemochonk basin stage k");
+                basin_stage_v_ = (uint16_t*) dmalloc(stage_elems * sizeof(uint16_t), "nemochonk basin stage v");
+                const BasinKvFootprint fp = basinkvs_[0]->footprint();
+                const double mib = 1.0 / double(1024 * 1024);
+                std::fprintf(stderr,
+                             "strata-poly: Nemochonk BasinKV: %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                             "cap=%d, index=%s, host=%s, UVA=%s | %.1f MiB VRAM, %.1f MiB host\n",
+                             basin_idx, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                             cfg.block_size, cfg.transfer_cap, opt_.basinkv_index.c_str(), opt_.basinkv_kv_quant.c_str(),
+                             basinkvs_[0]->is_using_uva() ? "yes" : "no",
+                             (double) fp.gpu_total_bytes * mib, (double) fp.host_pinned_bytes * mib);
+            }
+        } else {
+            const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+            const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
+            for (size_t il = 0; il < blocks_.size(); ++il) {
+                if (!runs((int) il) || mixer_of_[il] != Mixer::kAttn) continue;
+                Block& B = blocks_[il];
+                B.k_cache = (uint16_t*) kv_alloc(kv_row, 1);
+                B.v_cache = (uint16_t*) kv_alloc(kv_row, 1);
+                B.idx_keys = (uint16_t*) kv_alloc(idx_row, 1);
+            }
         }
     }
     if (!moe_ev_)
@@ -498,13 +573,24 @@ void Nemochonk::assign_scratch() {
         k_ = fb(n * kvd);
         v_ = fb(n * kvd);
         att_ = fb(n * hd);
-        idx_k_ = fb(n * (size_t) idx_dim_);
-        idx_q_ = fb(n * (size_t) idx_heads_ * (size_t) idx_dim_);
-        idx_w_ = fb(n * (size_t) idx_heads_);
-        sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
         att_part_ = fb((size_t) n_head_attn_ * 32 * ((size_t) head_dim_ + 2));
-        score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
-        score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
+        if (basinkv_on()) {
+            const int res_max = std::max(opt_.basinkv_resident, basin_stage_rows_);
+            basin_score_floats_ = std::max<size_t>(
+                strata::poly::attend_split_floats(basin_chunk_, n_head_attn_, std::max<int>((int) n, 64), head_dim_),
+                (size_t) n * (size_t) n_head_attn_ * (size_t) res_max);
+            basin_score_ = fb(basin_score_floats_);
+            awork_ = fb(n * hd);
+            part_out_ = fb(n * hd);
+            part_ml_ = fb(4 * n * (size_t) n_head_attn_);
+        } else {
+            idx_k_ = fb(n * (size_t) idx_dim_);
+            idx_q_ = fb(n * (size_t) idx_heads_ * (size_t) idx_dim_);
+            idx_w_ = fb(n * (size_t) idx_heads_);
+            sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
+            score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
+            score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
+        }
     }
     if (n_moe_ > 0) {
         latent_in_ = fb(n * (size_t) latent_);
@@ -526,11 +612,42 @@ void Nemochonk::assign_scratch() {
 #endif
 }
 
+std::string Nemochonk::row_format_tag() const {
+    if (!basinkv_on()) return "nemochonk-fp16kv-gdr-v1";
+    const BasinKvPool* pool = basinkv_of(0);
+    const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+    const uint64_t seed = pool ? pool->config().wht_seed : BasinKvConfig{}.wht_seed;
+    return "nemochonk:basinkv:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+}
+
 size_t Nemochonk::card_row_bytes() const {
-    if (!has_attn_) return 0;
+    size_t card_attn = 0;
+    for (size_t il = 0; il < mixer_of_.size(); ++il) {
+        if (runs((int) il) && mixer_of_[il] == Mixer::kAttn) ++card_attn;
+    }
+    if (card_attn == 0) return 0;
+    if (basinkv_on()) {
+        const BasinKvPool* pool = basinkv_of(0);
+        const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        return card_attn * basinkv_packed_row_bytes(n_kv_attn_, head_dim_, hq);
+    }
     const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
-    return (size_t) n_attn_ * (2 * kv_row + idx_row);
+    return card_attn * (2 * kv_row + idx_row);
+}
+
+bool Nemochonk::prepare_save_rows(int64_t end) {
+    if (!basinkv_on() || !basin_store_) return true;
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool || !pool->is_paged()) return true;
+    const int32_t need = pool->blocks_needed_to((int32_t) end);
+    if (need <= 0) return true;
+    try {
+        basin_store_->reserve(need, st_);
+        return true;
+    } catch (const BasinKvPoolExhausted&) {
+        return false;
+    }
 }
 
 void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
@@ -538,6 +655,18 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         throw std::logic_error("save_rows: the rows are outside the context");
     if (!has_attn_ || n == 0) return;
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    if (basinkv_on()) {
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool) return;
+        const size_t layer_bytes = (size_t) n * pool->packed_row_bytes();
+        for (const Block& B : blocks_) {
+            if (B.basin_layer < 0) continue;
+            pool->pad_zeros_to(B.basin_layer, (int32_t) (first + n), st_);
+            pool->export_rows_packed(B.basin_layer, (int32_t) first, (int32_t) n, dst, st_);
+            dst += layer_bytes;
+        }
+        return;
+    }
     const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
     const size_t kv_bytes = (size_t) n * kv_row, idx_bytes = (size_t) n * idx_row;
@@ -560,6 +689,19 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
         throw std::logic_error("load_rows: the rows are outside what was saved");
     if (!has_attn_ || n == 0) return;
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    if (basinkv_on()) {
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool) return;
+        const size_t rbytes = pool->packed_row_bytes();
+        const size_t layer_all = (size_t) count * rbytes;
+        const size_t skip = (size_t) (first - from) * rbytes;
+        for (const Block& B : blocks_) {
+            if (B.basin_layer < 0) continue;
+            pool->import_rows_packed(B.basin_layer, src + skip, (int32_t) first, (int32_t) n, st_);
+            src += layer_all;
+        }
+        return;
+    }
     const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
     const size_t kv_all = (size_t) count * kv_row, idx_all = (size_t) count * idx_row;
@@ -743,16 +885,20 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         nemochonk::l2_norm_qk_decode(qc, kc, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d), 1.0f,
                                      st_);
     } else {
-        conv4_silu(gdp_q_, B.conv_state, conv_w, qc, (int) q_channels, n, st_);
-        conv4_silu(gdp_k_, B.conv_state + 3 * q_channels, conv_w + 4 * q_channels, kc, (int) k_channels, n, st_);
+        float* const snap_conv = snap_bits_ ? snap_at_ + (B.conv_state - state_) : nullptr;
+        conv4_silu(gdp_q_, B.conv_state, conv_w, qc, (int) q_channels, n, st_, snap_conv, snap_stride_, snap_bits_);
+        conv4_silu(gdp_k_, B.conv_state + 3 * q_channels, conv_w + 4 * q_channels, kc, (int) k_channels, n, st_,
+                   snap_conv ? snap_conv + 3 * q_channels : nullptr, snap_stride_, snap_bits_);
         conv4_silu(gdp_v_, B.conv_state + 3 * (q_channels + k_channels), conv_w + 4 * (q_channels + k_channels),
-                   vc, (int) v_channels, n, st_);
+                   vc, (int) v_channels, n, st_,
+                   snap_conv ? snap_conv + 3 * (q_channels + k_channels) : nullptr, snap_stride_, snap_bits_);
         nemochonk::l2_norm_rows(qc, n * (int) h, (int) d, 1e-6f, 1.0f / sqrtf((float) d), st_);
         nemochonk::l2_norm_rows(kc, n * (int) (r * h), (int) d, 1e-6f, 1.0f, st_);
     }
     mark(6);
     nemochonk::gdp_recurrence(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
-                              gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_);
+                              gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_,
+                              snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_);
     if (n == 1) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
@@ -764,7 +910,110 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     mark(8);
 }
 
+void Nemochonk::attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) throw std::logic_error("Nemochonk BasinKV: missing current sequence pool");
+    const int64_t total = pos + n;
+    const size_t hq = (size_t) n_head_attn_ * (size_t) head_dim_;
+    const float scale = 1.0f / sqrtf((float) head_dim_);
+    const Kvq8 empty_q8{};
+    float* acc_ml = part_ml_;
+    float* piece_ml = part_ml_ + 2 * (size_t) n * (size_t) n_head_attn_;
+
+    auto run_piece = [&](const float* qp, int64_t p0, int np, bool whole, float* dst_out, float* dst_ml) {
+        if (np >= kStageRows) {
+            strata::poly::attend_batch(blas_, qp, basin_stage_k_, basin_stage_v_, p0, np, basin_score_,
+                                       basin_score_floats_, awork_, dst_out, head_dim_, n_head_attn_, n_kv_attn_,
+                                       scale, st_, 0, 0, whole, empty_q8, empty_q8, nullptr, nullptr, 0, nullptr,
+                                       dst_ml);
+        } else {
+            strata::poly::attend(qp, basin_stage_k_, basin_stage_v_, p0, np, basin_score_, basin_chunk_, dst_out,
+                                 head_dim_, n_head_attn_, n_kv_attn_, scale, st_, 0, 0, whole, nullptr, 0,
+                                 basin_score_floats_, empty_q8, empty_q8, nullptr, basin_score_floats_, dst_ml);
+        }
+    };
+
+    for (int64_t r0 = 0; r0 < total; r0 += basin_stage_rows_) {
+        const int m = (int) std::min<int64_t>(total - r0, basin_stage_rows_);
+        const bool first_piece = (r0 == 0);
+        pool->materialize_range_f16(basin_layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
+
+        const int t0 = (int) std::clamp<int64_t>(r0 - pos, 0, n);
+        const int t1 = (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
+        const int n_causal = t1 - t0;
+        const int n_full = n - t1;
+        if (n_causal > 0) {
+            const float* q_sub = q + (size_t) t0 * hq;
+            float* dst_out = first_piece ? (out + (size_t) t0 * hq) : part_out_;
+            float* dst_ml = first_piece ? (acc_ml + 2 * (size_t) t0 * (size_t) n_head_attn_) : piece_ml;
+            run_piece(q_sub, (pos + t0) - r0, n_causal, false, dst_out, dst_ml);
+            if (!first_piece)
+                strata::poly::merge_attn_piece(out + (size_t) t0 * hq,
+                                               acc_ml + 2 * (size_t) t0 * (size_t) n_head_attn_, part_out_, piece_ml,
+                                               n_causal, n_head_attn_, head_dim_, st_);
+        }
+        if (n_full > 0) {
+            const float* q_sub = q + (size_t) t1 * hq;
+            float* dst_out = first_piece ? (out + (size_t) t1 * hq) : part_out_;
+            float* dst_ml = first_piece ? (acc_ml + 2 * (size_t) t1 * (size_t) n_head_attn_) : piece_ml;
+            run_piece(q_sub, (int64_t) m - n_full, n_full, true, dst_out, dst_ml);
+            if (!first_piece)
+                strata::poly::merge_attn_piece(out + (size_t) t1 * hq,
+                                               acc_ml + 2 * (size_t) t1 * (size_t) n_head_attn_, part_out_, piece_ml,
+                                               n_full, n_head_attn_, head_dim_, st_);
+        }
+    }
+}
+
+void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
+    (void) il;
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) throw std::logic_error("Nemochonk BasinKV: missing current sequence pool");
+    const DecodeMat attn_proj[3] = {{&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}};
+    if (!(n == 1 && decode_q8_many(n_embd_, attn_proj, 3, xq_, st_))) {
+        lin(B.wq_a, xn_, q_, n, xq_);
+        lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+    }
+    if (n == 1) {
+        pool->append_decode_token_f32(B.basin_layer, k_, v_, (int32_t) pos, st_);
+    } else if (n <= 4) {
+        pool->sync_host_state(st_);
+        if ((int32_t) pos < pool->seq_len(B.basin_layer)) pool->truncate_layer(B.basin_layer, (int32_t) pos, st_);
+        const size_t kv_s = (size_t) n_kv_attn_ * (size_t) head_dim_;
+        for (int t = 0; t < n; ++t)
+            pool->append_decode_token_f32(B.basin_layer, k_ + (size_t) t * kv_s, v_ + (size_t) t * kv_s,
+                                          (int32_t) (pos + t), st_);
+    } else {
+        pool->append_prefill_chunk_f32(B.basin_layer, k_, v_, (int32_t) pos, n, st_, false);
+    }
+
+    uint16_t* hk = pool->hot_k(B.basin_layer);
+    uint16_t* hv = pool->hot_v(B.basin_layer);
+    const int res = pool->resident_tokens();
+    const float scale = 1.0f / sqrtf((float) head_dim_);
+
+    if (n == 1) {
+        const int64_t epos = pool->effective_pos(pos);
+        nemochonk::attend(q_, hk, hv, nullptr, 0, 0, 1, epos, 1, n_head_attn_, head_dim_, scale, att_, att_part_, st_);
+        pool->submit_lookahead_f32(B.basin_layer, q_, st_);
+    } else if (pos + n <= res) {
+        nemochonk::attend(q_, hk, hv, nullptr, 0, 0, n, pos, n, n_head_attn_, head_dim_, scale, att_, att_part_, st_);
+    } else {
+        attn_basinkv_exact(B.basin_layer, pos, n, q_, att_);
+        const int prime_cap = std::min(64, pool->config().sparse_blocks);
+        if (prime_cap > 0) {
+            const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_attn_ * (size_t) head_dim_;
+            pool->submit_lookahead_f32(B.basin_layer, q_last, st_, prime_cap);
+        }
+    }
+    lin(B.wo_a, att_, ao_, n);
+}
+
 void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
+    if (basinkv_on()) {
+        attn_basinkv(B, il, n, pos);
+        return;
+    }
     (void) il;
     const bool ps = nprof().mode == 1;
     double t0 = ps ? nemo_now_ms() : 0.0;
@@ -972,8 +1221,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             nemochonk::decode_moe_combine_norm(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                fp(B.routed_norm), latent_out_, latent_, rms_eps_, st_);
             lin(B.latent_up, latent_out_, h_, 1);
+            if (!B.hc_ffn_mix.p) axpy(h_, 1.0f, fo_, n_embd_, true, st_);
         } else {
-            if ((nc > 0 || cpu_any) && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
+            if ((nc > 0 || cpu_any) && B.hc_ffn_mix.p && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
                 fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
                     dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
                     fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
@@ -981,6 +1231,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 nemochonk::decode_moe_combine_norm_q8(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                       fp(B.routed_norm), xq_lat_, latent_, rms_eps_, st_);
                 lin(B.latent_up, latent_out_, h_, 1, xq_lat_);
+                if (!B.hc_ffn_mix.p) axpy(h_, 1.0f, fo_, n_embd_, true, st_);
             }
         }
         decode_wrote_hc3_ = fused_epilogue;
@@ -1466,6 +1717,84 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
     lin(B.latent_up, latent_out_, h_, n);
     axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
+}
+
+void Nemochonk::attn_store_only(Block& B, int n, int64_t pos) {
+    if (n <= 0) return;
+    lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+    if (basinkv_on()) {
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool) return;
+        if (n == 1) {
+            pool->append_decode_token_f32(B.basin_layer, k_, v_, (int32_t) pos, st_);
+        } else if (n <= 4) {
+            pool->sync_host_state(st_);
+            if ((int32_t) pos < pool->seq_len(B.basin_layer)) pool->truncate_layer(B.basin_layer, (int32_t) pos, st_);
+            const size_t kv_s = (size_t) n_kv_attn_ * (size_t) head_dim_;
+            for (int t = 0; t < n; ++t)
+                pool->append_decode_token_f32(B.basin_layer, k_ + (size_t) t * kv_s, v_ + (size_t) t * kv_s,
+                                              (int32_t) (pos + t), st_);
+        } else {
+            pool->append_prefill_chunk_f32(B.basin_layer, k_, v_, (int32_t) pos, n, st_, false);
+        }
+        return;
+    }
+    const int kv_dim = n_kv_attn_ * head_dim_;
+    store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
+    store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+    lin(B.idx_k, xn_, h_, n, xq_);
+    layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
+    store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
+}
+
+void Nemochonk::block_rows(int64_t pos, int n) {
+    if (!draft_ || n <= 0) return;
+    attn_store_only(blocks_[(size_t) n_layer_], n, pos);
+}
+
+void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
+    (void) from;
+    if (!draft_ || !basinkv_on()) return;
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) return;
+    const Block& B = blocks_[(size_t) n_layer_];
+    if (B.basin_layer >= 0) pool->pad_zeros_to(B.basin_layer, (int32_t) to, st_);
+}
+
+void Nemochonk::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    float* own = hn_ + n_embd_;
+    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+
+    rms_norm(x, fp(B.ffn_pre_exp_norm), shortcut_, n_embd_, 1, rms_eps_, st_);
+    bool routed_latent = false;
+    if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+        B.latent_down.scale == 1.0f)
+        routed_latent = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, nullptr, dec_rl_lat_,
+                                                        n_embd_, n_expert_, latent_, st_);
+    if (!routed_latent) {
+        lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
+        lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1);
+    }
+    ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "draft router and latent");
+    ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "draft moe ready");
+    kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+
+    attn_layer(B, n_layer_, 1, pos_ + i);
+    axpy(ao_, 1.f, x, n_embd_, true, st_);
+    rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    tok_ = nullptr;
+    moe_ffn(B, n_layer_, 1);
+    axpy(fo_, 1.f, x, n_embd_, true, st_);
+    rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+    Dev head = output_;
+    head.n_out = draft_rows();
+    lin(head, own, logits_, 1);
+    finish_logits(logits_, 1);
 }
 
 }  // namespace strata::poly
