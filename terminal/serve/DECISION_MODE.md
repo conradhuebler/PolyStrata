@@ -95,3 +95,76 @@ python3 terminal/tools/benchmark_decision_stream.py B lazy --no-prepare --seed 4
 ```
 
 The client uses one fixed arrival schedule per utterance and processes all partials in order. It logs request time, waiting time, latency from scheduled arrival, usage, score rows and a hash of the templated messages' input. Preparation is timed separately. The benchmark uses synthetic Mandarin ASR hypotheses. It does not run audio transcription or operate any desktop.
+
+## Experimental AX target selection
+
+The optional Python client in `terminal/tools/ax_planner.py` uses this same endpoint.
+It returns a suggestion and never sends input to the computer. Keep it in shadow mode.
+A score is normalized over the supplied candidates. A high score can still select the wrong button.
+
+Supply an immutable screen with one to fourteen trusted low-risk targets. The client
+keeps AX IDs and coordinates local. It serializes role and title in the options, plus
+`wait` and `plan`. Review titles before use because they become part of the prompt.
+The final state field holds the current user request. Change the version on any new
+goal, app, focus, screen or target list. Recheck the live version and permissions in
+the host. Never use a suggestion alone to authorize a click.
+
+Run the example from the repository root with Python 3.10+, requests, and a local
+server with Decision Mode and shared-prefix caching enabled. Set `AX_URL` to the
+server's loopback /v1 URL, `AX_MODEL` to its model ID, and supply `STRATA_API_KEY`
+through the environment. The defaults for this example are port 18427 and
+`qwen4-35b-a3b-ud-q4_k_xl`.
+
+```bash
+python3 terminal/tools/example_ax_planner.py
+```
+
+The example runs a synthetic music screen. It prints the selected target ID or
+`wait`, `plan`, or `stale`. It also shows the raw request, logits, candidate
+probabilities and cache counters. A changed version invalidates the result. The
+default minimum score is 0.85. Duplicate role-and-title pairs, invalid results,
+low-scoring clicks and unavailable services fall back to the planner.
+
+### Benchmark
+
+Run one arm per fresh server process. The same server can reuse checkpoints across
+requests even after a client omits its cache parameter. Use separate output folders.
+For the benchmark only, include the MiniSkydive source and parser dependencies
+on the import path. The reported run used MiniSkydive 6fe9d58.
+
+```bash
+PYTHONPATH=terminal:terminal/tools python3 -m unittest test_ax_planner serve.test_decision serve.test_decision_kv
+PYTHONPATH=terminal:/path/to/MiniSkydive/src python3 terminal/tools/benchmark_ax_planner.py run-decision --arms decision
+```
+
+Repeat with `--arms plain`, `--arms label` and `--arms line` after each restart.
+The line arm sends coordinates and uses MiniSkydive's streaming LineActionParser.
+The other arms share a choice prompt. Label streams one letter. Plain reads the
+first-step logits. Decision also prepares each screen once and reuses the KV cache.
+The benchmark waits for the full score to measure latency, including calls longer
+than the interactive client's 450 ms budget.
+
+On host 118 with Qwen4-35B-A3B-UD-Q4_K_XL, a shared RTX PRO 6000 Blackwell,
+12 CPU threads, all routed experts in host memory and 1024 MiB of shared prefix
+storage, the four arms produced the following results. Each saw 50 synthetic
+requests with three candidate orders. Invalid responses count as errors. Timing
+uses the first parsed command, first output letter or returned scores. Failed
+requests use time to the end of the response.
+
+| Arm | Correct first choice | Median ms | P95 ms |
+| --- | ---: | ---: | ---: |
+| Line | 127/150 | 441.9 | 755.0 |
+| Label | 106/150 | 265.7 | 286.8 |
+| Plain | 111/150 | 267.3 | 454.7 |
+| Decision after preparation | 108/150 | 161.0 | 198.3 |
+
+Median preparation was 216.6 ms. The first request including preparation took
+375.2 ms at the median. The two score modes disagreed on 33 inputs. The cached
+mode passed 54 proposed targets through the 0.85 and duplicate checks, of which
+9 were wrong. The test covers text and synthetic controls only. Load can vary
+between runs. It does not measure full MiniSkydive or desktop execution.
+
+A fresh run repeated only those 33 disagreements. The plain arm repeated 21
+of its own first choices. The cached arm repeated 9. These selected cases had
+different surrounding requests and cache history. This is a stability warning,
+not a diagnosis of the underlying cause.
