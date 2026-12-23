@@ -625,6 +625,7 @@ from strata_control import gpu_roles  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
+from serve import decision as decision_api
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import (  # noqa: E402
@@ -3425,6 +3426,9 @@ class StrataEngine:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if line.startswith("DS ") and getattr(cancel, "_strata_decision", None) is not None:
+                cancel._strata_decision.accept(line)
+                continue
             if line.startswith("T "):
                 cur_phase = "decode"
                 if tracker is not None:
@@ -4454,6 +4458,8 @@ class StrataEngine:
             k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
             k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
             k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            if getattr(cancel, "_strata_decision", None) is not None:
+                k0 += cancel._strata_decision.wire()
             return k0
 
         keys0 = _build_keys0(sampling)
@@ -5689,6 +5695,8 @@ class StrataEngine:
                 + ("" if hy4 else self.turn_key(ids))
                 + ("" if embeddings else self.prefix_key(sampling, ids))
                 + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+        if getattr(cancel, "_strata_decision", None) is not None:
+            keys += cancel._strata_decision.wire()
         self._note_cvec(0 if " cvec=0" in keys else 1)
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -5782,6 +5790,9 @@ class StrataEngine:
                     last_silence_act = self._activity()
                 if stall_state:
                     stall_state.clear()
+                if line.startswith("DS ") and getattr(cancel, "_strata_decision", None) is not None:
+                    cancel._strata_decision.accept(line)
+                    continue
                 if line.startswith("T "):
                     solo_phase = "decode"
                     if tracker is not None:
@@ -15692,6 +15703,10 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
+            # Reuse chat admission, model leases, disconnect handling and usage accounting.
+            classifier = path in ("/v1/classifier", "/v1/systemone") and os.getenv("STRATA_DECISION_MODE") == "1"
+            if classifier:
+                path = "/v1/chat/completions"
             reserved = False
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -15713,6 +15728,9 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                decision = decision_api.Choice(req) if classifier else None
+                if decision is not None:
+                    req = decision.chat(req.get("model"))
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -15837,6 +15855,8 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
+                    if decision is not None:
+                        self.cancel._strata_decision = decision
                     self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
@@ -15846,6 +15866,8 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except decision_api.DecisionError as e:
+                self._json(503, {"error": {"type": "decision_error", "message": str(e)}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
@@ -16388,6 +16410,11 @@ def make_handler(svc: Service):
                 stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
                 check_request_sampling(req)                       # ... and a sampling field of the wrong type
                 ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                decision = getattr(cancel, "_strata_decision", None)
+                if decision is not None:
+                    if (getattr(svc.engine, "info", None) or {}).get("decision") != 1 or max_new != 1:
+                        raise decision_api.DecisionError("a decision-enabled strata-poly engine is required")
+                    decision.bind(svc.tok)
                 pin_resolved = req.pop("_strata_pin_resolved", None)
                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
                 if pin_resolved is not None and pin_resolved["prefill_only"]:
@@ -16437,7 +16464,9 @@ def make_handler(svc: Service):
                         chunks = structured_chunks(chunks, validator)
                     chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                result = openai_collect(chunks)
+                decision = getattr(cancel, "_strata_decision", None)
+                return self._json(200, decision.response(result) if decision is not None else result)
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the

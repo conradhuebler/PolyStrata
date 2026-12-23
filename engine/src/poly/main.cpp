@@ -9,6 +9,7 @@
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
+#include "decision.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
@@ -1221,7 +1222,8 @@ struct Session {
                     const std::vector<int64_t>* extra_marks = nullptr,
                     PolyGrammarState* grammar = nullptr,
                     bool ephemeral = false,
-                    ThinkBudgetState* think_budget = nullptr) {
+                    ThinkBudgetState* think_budget = nullptr,
+                    const strata::poly::Decision* decision = nullptr) {
         Result r;
         Conversations<Engine>::ScopedSuppressKvReclaim suppress_kv_reclaim(kept, ephemeral);
         const int64_t n = (int64_t) ids.size();
@@ -1409,6 +1411,12 @@ struct Session {
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
         engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
+        if (decision) {
+            // The last prompt row is available before any sampling or penalties.
+            decision->emit(engine.logits(), engine.n_vocab());
+            r.finish = "stop";
+            return r;
+        }
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -2503,7 +2511,8 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
-               GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, const std::vector<int32_t>* bin_ids = nullptr) {
+               GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
+               const std::vector<int32_t>* bin_ids = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
@@ -2555,6 +2564,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "decision_ids") {
+            if (!decision.parse(v, tok.data() + tok.size(), vocab)) return false;
         } else if (key == "logit_bias") {
             if (!parse_logit_bias(v, s.logit_bias)) return false;
         } else if (key == "grammar") {
@@ -3637,6 +3648,8 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
+    const char* mode = std::getenv("STRATA_DECISION_MODE");
+    const bool decision_enabled = mode && std::strcmp(mode, "1") == 0;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -3659,7 +3672,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3667,7 +3680,8 @@ int serve(Session& ss) {
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
-                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
+                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
+                decision_enabled ? " decision=1" : "", (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
@@ -6009,8 +6023,11 @@ int serve(Session& ss) {
         std::vector<int64_t> extra_marks;
         GenGrammarReq gen_gram;
         ThinkBudgetConfig gen_think_cfg;
+        strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
-                       img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, &bin_ids)) {
+                       img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(), &bin_ids) ||
+            (!decision.ids.empty() && (!decision_enabled || max_new != 1 || admit_max > 1 ||
+                                       req_prefill_only || line.rfind("GENI ", 0) == 0))) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -6144,7 +6161,14 @@ int serve(Session& ss) {
         int64_t resumed_yielded_unread = 0;
         size_t yielded_slot = slots.size();
         try {
-            if (ahead) {
+            if (ahead && !decision.ids.empty()) {
+                // Co-prefill stores this slot's first logits independently of the active sequence.
+                r.resume = n;
+                std::printf("RESUME %lld\n", n);
+                const auto& row = slots[(size_t) admit].first;
+                decision.emit(row.data(), (int) row.size());
+                r.finish = "stop";
+            } else if (ahead) {
                 r.resume = n;
                 std::printf("RESUME %lld\n", n);
                 if (s.seed != 0) ss.rng.seed(s.seed);
@@ -6299,7 +6323,7 @@ int serve(Session& ss) {
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
-                    req_think_budget.get());
+                    req_think_budget.get(), decision.ids.empty() ? nullptr : &decision);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 if (r.ephemeral_refused) {

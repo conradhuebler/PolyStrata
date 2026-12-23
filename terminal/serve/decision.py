@@ -1,0 +1,112 @@
+"""Single-question Decision Mode. Simple Jev-style choice, using the active
+model's original next-token head. No classifier weights or generation needed.
+"""
+from __future__ import annotations
+
+import json
+import math
+import string
+
+
+class DecisionError(RuntimeError):
+    """Fail closed on missing, invalid or incomplete engine output."""
+
+
+def encode_json(value):
+    # Keep user-provided markup out of model-specific control tokens.
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace(
+        "<", "\\u003c").replace(">", "\\u003e")
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+class Choice:
+    """One request only. Never share a row across concurrent slots."""
+
+    def __init__(self, req):
+        if set(req) - {"model", "state", "questions", "options"} or "state" not in req:
+            raise ValueError("send model, state, questions and optional options")
+        questions = req.get("questions")
+        if not isinstance(questions, dict) or len(questions) != 1:
+            raise ValueError("exactly one question required")
+        self.name, question = next(iter(questions.items()))
+        if not _text(self.name) or not isinstance(question, dict) or question.get("type") != "choice":
+            raise ValueError("expected a named choice question")
+        if set(question) != {"type", "instructions", "criteria"} or not _text(question.get("instructions")):
+            raise ValueError("choice requires instructions and criteria")
+        options = req.get("options", {})
+        if not isinstance(options, dict) or set(options) - {"raw_logits"}:
+            raise ValueError("only options.raw_logits is supported")
+        self.raw = options.get("raw_logits", False)
+        if not isinstance(self.raw, bool):
+            raise ValueError("raw_logits must be boolean")
+        criteria = question["criteria"]
+        if not isinstance(criteria, dict) or not 2 <= len(criteria) <= 16:
+            raise ValueError("provide 2 to 16 named choices")
+        if not all(_text(k) and (v is None or isinstance(v, str)) for k, v in criteria.items()):
+            raise ValueError("each choice needs a nonempty name and a description or null")
+        self.names = tuple(criteria)
+        self.labels = string.ascii_uppercase[:len(criteria)]
+        self.instructions = question["instructions"]
+        self.criteria = dict(zip(self.labels, criteria.items()))
+        self.state = req["state"]
+        self.ids = ()
+        self.row = None
+        self.invalid = False
+
+    def chat(self, model):
+        prompt = self.instructions + "\nOptions: " + encode_json(self.criteria)
+        prompt += "\nReply with exactly one capital letter from the options. No explanation."
+        return {"model": model, "messages": [{"role": "system", "content": prompt},
+                                             {"role": "user", "content": encode_json(self.state)}],
+                "max_tokens": 1, "stream": False, "temperature": 0, "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": False}}
+
+    def bind(self, tokenizer):
+        ids = []
+        opts = {"at_start": False} if getattr(tokenizer, "spm", False) else {}
+        for label in self.labels:
+            pieces = tokenizer.encode(label, parse_special=False, **opts)
+            if len(pieces) != 1 or pieces[0] < 0 or tokenizer.decode(pieces) != label:
+                raise ValueError("this tokenizer cannot encode the choice labels as single tokens")
+            ids.append(int(pieces[0]))
+        if len(set(ids)) != len(ids):
+            raise ValueError("choice labels must have distinct token ids")
+        self.ids = tuple(ids)
+
+    def wire(self):
+        if not self.ids:
+            raise DecisionError("choice labels not bound")
+        return " decision_ids=" + ",".join(map(str, self.ids))
+
+    def accept(self, line):
+        # Keep draining DONE/BADM even when an engine row is malformed.
+        try:
+            fields = [item.split(":") for item in line.split()[1:]]
+            ids = tuple(int(i) for i, _ in fields)
+            row = [float(x) for _, x in fields]
+            if self.row is not None or ids != self.ids or not row or not all(map(math.isfinite, row)):
+                self.invalid = True
+            else:
+                self.row = row
+        except (ValueError, OverflowError):
+            self.invalid = True
+
+    def response(self, chat):
+        if self.invalid or self.row is None or chat["usage"]["completion_tokens"] != 0:
+            raise DecisionError("engine returned no complete decision row")
+        peak = max(self.row)
+        weights = [math.exp(x - peak) for x in self.row]
+        total = math.fsum(weights)
+        probs = [x / total for x in weights]
+        order = sorted(range(len(probs)), key=self.row.__getitem__, reverse=True)
+        best, second = order[:2]
+        result = {"type": "choice", "choice": self.names[best], "confidence": probs[best],
+                  "probabilities": dict(zip(self.names, probs)), "calibrated": False,
+                  "margin": probs[best] - probs[second]}
+        if self.raw:
+            result["logits"] = dict(zip(self.names, self.row))
+        return {"model": chat["model"], "answers": {self.name: result}, "usage": chat["usage"],
+                "timings": chat.get("timings", {})}
