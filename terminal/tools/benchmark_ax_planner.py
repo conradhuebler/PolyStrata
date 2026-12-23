@@ -9,11 +9,17 @@ import time
 from pathlib import Path
 from string import ascii_uppercase
 
-from serve.decision import Choice, encode_json
-from skydive_agent.actions.parser import LineActionParser
-
 from ax_cases_zh import PAGES
-from ax_planner import RULES, AXPlanner, Screen, Target, resolve
+from ax_planner import (
+    RULES,
+    AXPlanner,
+    Screen,
+    Target,
+    combine_orders,
+    incomplete_target,
+    resolve,
+)
+from serve.decision import Choice, encode_json
 
 
 def ms(start):
@@ -21,6 +27,8 @@ def ms(start):
 
 
 def stream(client, body, screen, arm, clock):
+    from skydive_agent.actions.parser import LineActionParser
+
     choice = Choice(body)
     chat = choice.chat(client.model)
     if arm == "line":
@@ -106,7 +114,14 @@ def stream(client, body, screen, arm, clock):
 
 def classify(client, body, screen, clock):
     d = client.post(body, 15)
-    pick = resolve(screen, screen.version, client.model, d)
+    goal = body["state"]["goal"]
+    mirror = None
+    if client.balanced and len(screen.targets) > 1 and not incomplete_target(screen, goal):
+        other = screen.request(client.model, goal, raw=True, reverse=True)
+        if "kv_cache" not in body["options"]:
+            del other["options"]["kv_cache"]
+        mirror = client.post(other, 15)
+    pick = resolve(screen, screen.version, client.model, d, goal=goal, mirror=mirror)
     ready = ms(clock)
     answer = d["answers"]["next"]
     raw, probs = answer["logits"], answer["probabilities"]
@@ -115,20 +130,28 @@ def classify(client, body, screen, clock):
     assert all(abs(probs[k] - w / sum(weights.values())) < 1e-6 for k, w in weights.items())
     assert d["usage"]["completion_tokens"] == 0 and d["model"] == client.model
     assert max(raw, key=raw.get) == answer["choice"]
+    if mirror is not None:
+        second = mirror["answers"]["next"]
+        probs = combine_orders(probs, second["probabilities"])
+        raw = {t: (v + second["logits"][t]) / 2 for t, v in raw.items()}
+        assert max(raw, key=raw.get) == max(probs, key=probs.get)
     gated = pick.kind
     if gated == "target":
         gated = next(f"t{i}" for i, t in enumerate(screen.targets) if t.uid == pick.uid)
     return {
-        "pred": answer["choice"],
+        "pred": max(probs, key=probs.get),
         "gated": gated,
-        "score": answer["confidence"],
+        "score": max(probs.values()),
+        "calls": 1 + int(mirror is not None),
+        "first_logits": answer["logits"],
+        "reverse_logits": mirror["answers"]["next"]["logits"] if mirror else None,
         "logits": raw,
         "probs": probs,
         "ready": ready,
         "elapsed": ready,
         "tokens": 0,
-        "total": d["usage"]["prompt_tokens"],
-        "cached": d["timings"]["cache_n"],
+        "total": d["usage"]["prompt_tokens"] + (mirror["usage"]["prompt_tokens"] if mirror else 0),
+        "cached": d["timings"]["cache_n"] + (mirror["timings"]["cache_n"] if mirror else 0),
     }
 
 
@@ -136,6 +159,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
     p.add_argument("--pilot", action="store_true")
+    p.add_argument("--balanced", action="store_true", help="score AX choices in both orders")
     p.add_argument(
         "--arms",
         nargs="+",
@@ -146,7 +170,7 @@ def main():
     p.add_argument("--model", default="qwen4-35b-a3b-ud-q4_k_xl")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    client = AXPlanner(args.base_url, args.model, os.getenv("STRATA_API_KEY"))
+    client = AXPlanner(args.base_url, args.model, os.getenv("STRATA_API_KEY"), balanced=args.balanced)
     with (args.out / "trials.jsonl").open("x", encoding="utf-8") as f:
 
         def record(r):
@@ -198,6 +222,7 @@ def main():
                             app=app,
                             index=k,
                             order=n,
+                            balanced=client.balanced and arm in ("plain", "decision"),
                             group=("direct", "direct", "correct", "wait", "plan")[k],
                             goal=goal,
                             state=body["state"],

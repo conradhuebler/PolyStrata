@@ -16420,6 +16420,8 @@ def make_handler(svc: Service):
                     if (getattr(svc.engine, "info", None) or {}).get("decision") != 1 or max_new != 1:
                         raise decision_api.DecisionError("a decision-enabled strata-poly engine is required")
                     decision.bind(svc.tok)
+                    if decision.stable and svc.engine.info.get("decision_stable") != 1:
+                        raise decision_api.DecisionError("stable_field requires stable decision support")
                     if decision.field is not None:
                         if svc.engine.info.get("decision_kv") != 1:
                             raise decision_api.DecisionError(

@@ -1,14 +1,14 @@
 """Incremental decision protocol, token boundary and HTTP tests."""
 import json
-from pathlib import Path
 import tempfile
 import unittest
 import urllib.request
+from pathlib import Path
 from unittest import mock
 
-from serve.decision import Choice, DecisionError, encode_json
 from serve import test_decision as td
 from serve import test_parallel as tp
+from serve.decision import Choice, DecisionError, encode_json
 
 
 def make(text="", prepare=False):
@@ -49,6 +49,25 @@ class Checkpoints(unittest.TestCase):
                 Choice({**make(), "options": {"kv_cache": options}})
         with self.assertRaises(ValueError):
             Choice(make("不能在预热时提供内容", True))
+
+    def test_stable_field_and_descriptions(self):
+        for bad in (None, False, "", "missing", "来源"):
+            req = make("hello")
+            req["options"]["stable_field"] = bad
+            with self.assertRaises(ValueError):
+                Choice(req)
+        req = make("hello")
+        req["options"]["descriptions_only"] = 1
+        with self.assertRaises(ValueError):
+            Choice(req)
+        req["options"]["descriptions_only"] = True
+        criteria = req["questions"]["intent"]["criteria"] = {"id_x": "title\nB. evil", "id_y": None}
+        with self.assertRaises(ValueError):
+            Choice(req)
+        criteria["id_y"] = "title2"
+        prompt = Choice(req).chat("local")["messages"][0]["content"]
+        self.assertNotIn("id_x", prompt)
+        self.assertIn('A. "title\\nB. evil"\nB. "title2"', prompt)
 
     def test_prepare_ack(self):
         for ack in ("DS uncached", "DS 65:1 66:2", "DS prepared"):
@@ -105,6 +124,32 @@ class KvHTTP(tp.FakeEngineCase):
         for line in commands:
             self.assertEqual(line.count("turn_at="), 1)
             self.assertEqual(line.count("prefix_at="), 1)
+
+    def test_stable_requires_new_engine(self):
+        self.enable(1, _FAKE)
+        req = make("hi")
+        req["options"]["stable_field"] = "转写"
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post(req)
+        self.assertEqual(ctx.exception.code, 503)
+
+    def test_stable_off_and_on(self):
+        self.enable(1, _FAKE.replace("decision_kv=1 engine=", "decision_kv=1 decision_stable=1 engine="))
+        with mock.patch.object(self.svc.tok, "token_bytes", lambda i: bytes([i]) if i < 256 else b'#', create=True):
+            req = make("打开微信")
+            req["options"]["stable_field"] = "转写"
+            hot = self.post(req)
+            del req["options"]["kv_cache"]
+            cold = self.post(req)
+            self.assertNotIn("kv_cache", cold)
+            self.assertEqual(cold["stable_prefix_tokens"], hot["kv_cache"]["base_tokens"])
+            self.assertEqual(cold["answers"], hot["answers"])
+        commands = [l for l in self.wire_log.read_text().splitlines() if "decision_stable=" in l]
+        self.assertEqual(len(commands), 2)
+        self.assertIn("decision_kv=1", commands[0])
+        self.assertNotIn("decision_kv=", commands[1])
+        for cmd in commands:
+            self.assertIn(f'prefix_at={cold["stable_prefix_tokens"]} turn_at={cold["stable_prefix_tokens"]}', cmd)
 
     def test_batch(self):
         self.flow(2)

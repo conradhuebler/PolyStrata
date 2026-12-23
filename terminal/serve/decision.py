@@ -38,8 +38,11 @@ class Choice:
         if set(question) != {"type", "instructions", "criteria"} or not _text(question.get("instructions")):
             raise ValueError("choice requires instructions and criteria")
         options = req.get("options", {})
-        if not isinstance(options, dict) or set(options) - {"raw_logits", "kv_cache"}:
-            raise ValueError("expected options.raw_logits or options.kv_cache")
+        if not isinstance(options, dict) or set(options) - {"raw_logits", "kv_cache", "stable_field", "descriptions_only"}:
+            raise ValueError("expected raw_logits, kv_cache, stable_field, or descriptions_only")
+        self.descriptions_only = options.get("descriptions_only", False)
+        if not isinstance(self.descriptions_only, bool):
+            raise ValueError("descriptions_only must be boolean")  # noqa: TRY004 - request validation
         self.base = self.tip = 0
         self.field = None
         self.prepare = self.prepared = False
@@ -55,14 +58,25 @@ class Choice:
                 raise ValueError("kv_cache.field must name a string in state and prepare must be boolean")
             if self.prepare and state[self.field]:
                 raise ValueError("prepare requires an empty incremental field")
+        self.stable = "stable_field" in options
+        self.cache = self.field is not None
+        if self.stable:
+            key = options["stable_field"]
+            if (not _text(key) or not isinstance(req["state"], dict)
+                    or not isinstance(req["state"].get(key), str)
+                    or (self.cache and self.field != key)):
+                raise ValueError("stable_field must identify the same string field as kv_cache")
+            self.field = key
         self.raw = options.get("raw_logits", False)
         if not isinstance(self.raw, bool):
-            raise ValueError("raw_logits must be boolean")
+            raise ValueError("raw_logits must be boolean")  # noqa: TRY004 - request validation
         criteria = question["criteria"]
         if not isinstance(criteria, dict) or not 2 <= len(criteria) <= 16:
             raise ValueError("provide 2 to 16 named choices")
         if not all(_text(k) and (v is None or isinstance(v, str)) for k, v in criteria.items()):
             raise ValueError("each choice needs a nonempty name and a description or null")
+        if self.descriptions_only and not all(_text(v) for v in criteria.values()):
+            raise ValueError("descriptions_only requires text for every choice")
         self.names = tuple(criteria)
         self.labels = string.ascii_uppercase[:len(criteria)]
         self.instructions = question["instructions"]
@@ -73,7 +87,12 @@ class Choice:
         self.invalid = False
 
     def chat(self, model):
-        prompt = self.instructions + "\nOptions: " + encode_json(self.criteria)
+        if self.descriptions_only:
+            # Keep opaque client IDs out of the prompt. Quote untrusted titles on one line.
+            prompt = self.instructions + "\n" + "\n".join(
+                f"{letter}. {encode_json(desc)}" for letter, (_, desc) in self.criteria.items())
+        else:
+            prompt = self.instructions + "\nOptions: " + encode_json(self.criteria)
         prompt += "\nReply with exactly one capital letter from the options. No explanation."
         return {"model": model, "messages": [{"role": "system", "content": prompt},
                                              {"role": "user", "content": encode_json(self.state)}],
@@ -131,7 +150,11 @@ class Choice:
         if self.field is not None:
             if not self.base:
                 raise DecisionError("missing decision cache boundaries")
-            keys += f" decision_kv={2 if self.prepare else 1} prefix_at={self.base} turn_at={self.tip}"
+            if self.cache:
+                keys += f" decision_kv={2 if self.prepare else 1}"
+            if self.stable:
+                keys += " decision_stable=1"
+            keys += f" prefix_at={self.base} turn_at={self.base if self.stable else self.tip}"
         return keys
 
     def accept(self, line):
@@ -173,7 +196,9 @@ class Choice:
             result["logits"] = dict(zip(self.names, self.row))
         response = {"model": chat["model"], "answers": {self.name: result}, "usage": chat["usage"],
                     "timings": chat.get("timings", {})}
-        if self.field is not None:
+        if self.stable:
+            response["stable_prefix_tokens"] = self.base
+        if self.cache:
             response["kv_cache"] = {"base_tokens": self.base, "transcript_end": self.tip,
                                     "reused_tokens": response["timings"].get("cache_n")}
         return response

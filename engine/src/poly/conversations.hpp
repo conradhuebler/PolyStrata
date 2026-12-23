@@ -249,7 +249,8 @@ public:
     /// When `ephemeral` is true, switching away from `cur()` must keep `cur()` in RAM without evicting any
     /// protected long conversation (>= kProtectedLongTokens) or spilling to disk; if it cannot, `resume()` leaves
     /// all state untouched and returns `-1`.
-    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false) {
+    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false,
+                   int64_t stable_base = -1) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         struct EphemeralScope {
             bool& guard;
@@ -292,6 +293,29 @@ public:
         ++clock_;
         drain_disk_convs_locked();
         prune_dead_cow_locked();
+        // Stable decisions may resume only at the exact static cut. In particular,
+        // a longer prompt or another request's last-turn checkpoint changes the
+        // quantized prefill shape. Zero requests the same shape with no reuse.
+        if (stable_base >= 0) {
+            if (stable_base > 0 && stable_base < n) {
+                AutoPrefixPruneGuard auto_prune_guard(*this);
+                for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+                    auto& p = auto_prefixes_[i];
+                    if (p.stable_decision && len(p.slot) == stable_base && has_mark(p.slot, stable_base) &&
+                        std::equal(p.slot.seq.begin(), p.slot.seq.end(), ids.begin())) {
+                        ScopedValueGuard auto_load_guard(loading_auto_prefix_, i);
+                        const int64_t got = from_pinned(p.slot, stable_base, " (decision)");
+                        if (got > 0) p.stamp = clock_;
+                        return got;
+                    }
+                }
+            }
+            if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+            slots_[cur_] = Slot{};
+            cur_fresh_ = true;
+            e_.reset();
+            return 0;
+        }
         const int64_t best_lcp = o_.radix_prefix ? best_lcp_locked(ids) : 0;
         const auto resumed = [&](int64_t pos) {
             arm_radix_fork(best_lcp, pos, n);
@@ -362,6 +386,7 @@ public:
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
                 const PinnedEntry& p = auto_prefixes_[i];
+                if (p.stable_decision) continue;
                 const bool disk_only = p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id));
                 if (ephemeral_guard_ && disk_only) continue;
                 const int64_t c = common(p.slot.seq, ids);
@@ -1594,7 +1619,7 @@ public:
     /// When `captured_new` is non-null, it is set to true ONLY when a brand-new auto-prefix entry (or an unpersisted
     /// lazy entry) is captured.  When `existing_disk_path` is non-null, it receives any already-attached disk path.
     Restored pin_auto_prefix(int64_t at, bool* captured_new = nullptr, std::string* existing_disk_path = nullptr,
-                             bool* matched_explicit_pin = nullptr, bool short_decision = false) {
+                             bool* matched_explicit_pin = nullptr, bool short_decision = false, bool stable = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (captured_new) *captured_new = false;
         if (existing_disk_path) existing_disk_path->clear();
@@ -1608,6 +1633,7 @@ public:
             if (s.seq[(size_t) i] < 0) return Restored::other;
         prune_dead_cow_locked();
         for (PinnedEntry& p : pinned_) {
+            if (stable) break;
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
                 (has_mark(p.slot, at) || (p.disk_lazy && !p.disk_path.empty()))) {
                 p.stamp = ++clock_;
@@ -1618,6 +1644,7 @@ public:
         size_t lazy_idx = auto_prefixes_.size();
         for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
             PinnedEntry& p = auto_prefixes_[i];
+            if (p.stable_decision != stable) continue;
             if (len(p.slot) != at || !std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin())) continue;
             if (!p.disk_lazy && has_mark(p.slot, at)) {
                 // A later request can mark an existing periodic checkpoint explicitly. Upgrade
@@ -1642,7 +1669,7 @@ public:
 
         // BasinKV paged pool: a copy-on-write snapshot of the engine's rows instead of a host copy of them. The
         // entry keeps its checkpoints and no rows; a shared-prefix file is still written from the engine's rows.
-        if (cow_supported()) {
+        if (!stable && cow_supported()) {
             const Restored r = pin_auto_prefix_cow(s, at, lazy_idx, captured_new, existing_disk_path);
             if (r != Restored::other) return r;
         }
@@ -1694,6 +1721,7 @@ public:
             if (captured_new) *captured_new = entry.disk_path.empty();
         } else {
             PinnedEntry entry;
+            entry.stable_decision = stable;
             entry.resident = false;
             entry.stamp = ++clock_;
             entry.slot = std::move(in);
@@ -2522,6 +2550,7 @@ private:
         // Disk positions are independent of RAM marks, which can be added or dropped.
         // Empty means only the endpoint is known (e.g. a newly attached disk path).
         std::vector<int64_t> disk_mark_positions;
+        bool stable_decision = false;
     };
     struct Held {
         size_t count = 0, bytes = 0;

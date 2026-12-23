@@ -11,10 +11,20 @@
 
 namespace strata::poly {
 
+// The prefill thread normally adjusts CPU work from timings of earlier requests.
+// A stable score must not depend on those timings. Scope the policy to this read.
+inline thread_local bool stable_decision_read = false;
+struct StableDecisionRead {
+    bool previous = stable_decision_read;
+    explicit StableDecisionRead(bool active) { stable_decision_read = active; }
+    ~StableDecisionRead() { stable_decision_read = previous; }
+};
+
 struct Decision {
     std::vector<int32_t> ids;
     // 0 = ordinary score, 1 = branch and score, 2 = prepare the base only.
     int cache = 0;
+    bool stable = false;
     bool captured = false;
 
     bool parse(const char* begin, const char* end, int vocab) {

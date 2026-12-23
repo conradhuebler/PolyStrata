@@ -28,7 +28,7 @@ curl -fsS http://127.0.0.1:18426/v1/classifier \
 ## Contract and limits
 
 * Send one named `choice` with instructions, a state value and 2 to 16 unique option names. Each description is a string or null. The model field is optional on a single-model service. Use `raw_logits` (default false) for raw scores. Optional `kv_cache` controls incremental reuse as described below. This version does not support images, tools, ranking, multiple questions or streaming.
-* A stable client order matters. The server serializes state and maps options to A through P in insertion order. It verifies each label encodes to one distinct reversible token. Arbitrary option names may span many tokens. They are in the prompt, while only the letter tokens are scored.
+* A stable client order matters. The server serializes state and maps options to A through P in insertion order. It verifies each label encodes to one distinct reversible token. Arbitrary option names may span many tokens. By default they are in the prompt, while only the letter tokens are scored. Set `options.descriptions_only=true` to render one quoted description per letter, keeping the keys only for response mapping. This requires nonempty descriptions.
 * The normal input template, authentication, admission, queue and cancellation flow are used. A generation budget of one reserves the first position. The `decision_ids` request key selects a raw score row from prefill, or the matching slot's saved first row after co-prefill. The engine sends a single `DS` row before DONE, without sampling, a generated token or a decode loop. Each request owns its reader state. The server rejects repeated, missing, reordered and nonfinite scores.
 * Read `answers.<name>.choice`, `probabilities`, `confidence`, `margin`, `calibrated` (false), and optionally `logits`. For each candidate i the weight is exp(logit_i − max(logits)). Divide each weight by the sum across the requested labels only. The maximum probability is confidence, the gap to the runner-up is margin, and ties use input order. These quantities describe relative preferences inside a closed set. They cannot certify correctness or authorize an irreversible operation. Supply a wait or unknown option when abstention is needed.
 * Successful replies include model, timings and usage with zero completion tokens. A malformed request or unsupported tokenizer returns 400. A missing capability or incomplete score row returns 503. Standard endpoint errors still apply. The classification path keeps full model prefill and the existing vocabulary projection. Incremental snapshot reuse is opt-in.
@@ -84,6 +84,25 @@ The short-decision path allows checkpoints at 16 tokens or later. Ordinary share
 
 The grouping of model operations can change when restoring a checkpoint or splitting a prefill. Quantized logits and sometimes top choices can differ even at zero temperature. Measure task-specific behavior alongside speed. Current hardware validation covers CUDA and Qwen4.
 
+### Stable scoring for comparisons
+
+With `decision_stable=1` in engine INFO, set `options.stable_field` to the
+same changing string field in both arms. For example, with the final field
+`goal` the no-reuse options are `{"raw_logits":true,"stable_field":"goal"}`.
+For the cached arm add `"kv_cache":{"field":"goal"}` to that options object.
+To prepare, also set `prepare` inside `kv_cache` to true and send an empty goal.
+
+The engine caps the static read at the identical token boundary for both paths.
+It only restores tagged snapshots at that exact cut, including recurrent state.
+A cache miss uses the same read shape. The score response includes
+`stable_prefix_tokens`. Compare it with `timings.cache_n` to verify reuse.
+The stable mode gives up reuse of the changing transcript beyond the static
+cut. It freezes automatic offloaded expert scheduling for the scoring request
+(half of the eligible experts on CPU), respecting a fixed CPU share if set.
+A fixed placement, tokenizer, and backend still matter. This is no guarantee
+of bitwise reproducibility across devices, backends or unrelated configurations.
+Omitting both new options preserves the existing chat and incremental protocols.
+
 ## Streaming evaluation
 
 Run `python3 -m unittest serve.test_decision_kv serve.test_decision serve.test_logprobs serve.test_logprobs_parallel` with `PYTHONPATH=terminal`. The replay client reads `STRATA_API_KEY`. Point A at the previous Decision Mode server and B at the updated server with the same model. Run from the repository root and use a fresh output folder for each pass.
@@ -109,6 +128,22 @@ The final state field holds the current user request. Change the version on any 
 goal, app, focus, screen or target list. Recheck the live version and permissions in
 the host. Never use a suggestion alone to authorize a click.
 
+This client opts in to stable scoring and description-only rendering. It puts
+non-click actions first, then sorts by title, role and local ID. The response
+key always indexes the original immutable snapshot. On an explicit replacement
+between two unique literal titles it scores just the new click. A partial
+click reference that only prefixes a title is withheld. These rules are
+narrow Mandarin heuristics. Use the untouched ASR text in the full planner.
+
+The default client scores once. For two orders, construct
+`AXPlanner(url, model, key, balanced=True)` and call `prepare` on the same
+client. It prepares both prefixes and checks the current version between
+scores. It reverses only the controls and combines probabilities by snapshot
+key using their normalized geometric mean before applying the confidence
+gate. It skips a redundant second read for one control or an incomplete
+reference. Both calls share a timeout budget. A missed deadline, bad response
+or unresolved duplicate yields no target.
+
 Run the example from the repository root with Python 3.10+, requests, and a local
 server with Decision Mode and shared-prefix caching enabled. Set `AX_URL` to the
 server's loopback /v1 URL, `AX_MODEL` to its model ID, and supply `STRATA_API_KEY`
@@ -127,8 +162,8 @@ low-scoring clicks and unavailable services fall back to the planner.
 
 ### Benchmark
 
-Run one arm per fresh server process. The same server can reuse checkpoints across
-requests even after a client omits its cache parameter. Use separate output folders.
+Use separate output folders. Stable AX scoring explicitly bypasses reuse in
+the plain arm. Restart between arms when comparing against a legacy engine.
 For the benchmark only, include the MiniSkydive source and parser dependencies
 on the import path. The reported run used MiniSkydive 6fe9d58.
 
@@ -138,13 +173,15 @@ PYTHONPATH=terminal:/path/to/MiniSkydive/src python3 terminal/tools/benchmark_ax
 ```
 
 Repeat with `--arms plain`, `--arms label` and `--arms line` after each restart.
+Add `--balanced` to the plain or decision arm to measure both orders.
+Each score row records both sets of logits if a second read was needed.
 The line arm sends coordinates and uses MiniSkydive's streaming LineActionParser.
 The other arms share a choice prompt. Label streams one letter. Plain reads the
 first-step logits. Decision also prepares each screen once and reuses the KV cache.
 The benchmark waits for the full score to measure latency, including calls longer
 than the interactive client's 450 ms budget.
 
-On host 118 with Qwen4-35B-A3B-UD-Q4_K_XL, a shared RTX PRO 6000 Blackwell,
+In the original benchmark at commit `3af45f9` on host 118 with Qwen4-35B-A3B-UD-Q4_K_XL, a shared RTX PRO 6000 Blackwell,
 12 CPU threads, all routed experts in host memory and 1024 MiB of shared prefix
 storage, the four arms produced the following results. Each saw 50 synthetic
 requests with three candidate orders. Invalid responses count as errors. Timing
@@ -166,5 +203,33 @@ between runs. It does not measure full MiniSkydive or desktop execution.
 
 A fresh run repeated only those 33 disagreements. The plain arm repeated 21
 of its own first choices. The cached arm repeated 9. These selected cases had
-different surrounding requests and cache history. This is a stability warning,
-not a diagnosis of the underlying cause.
+different surrounding requests and cache history. The follow-up below isolates the two sources of drift.
+
+### Stability and position follow-up
+
+On host 118, all 150 archived pairs had some unequal returned logits. The top
+choice changed on 33. Even six uncached inputs scored twice changed three
+winners. With a fixed expert split, repeated uncached scores were identical,
+but preparing the prefix still changed a winner. With stable scoring, replaying
+the original prompts produced identical returned scores in 150/150 pairs,
+including all 33. All prepared requests reused the static cut. Uncached calls
+reused zero tokens. The same check passed for the updated single-order client.
+
+In a fresh interleaved run on the same Qwen4 setup, the table counts the
+client's final suggestion after the 0.85 gate. A wrong target is a returned
+ID that differs from the expected outcome. Times include client processing,
+exclude preparation and use a 15 s observation timeout.
+
+| Client | Correct | Wrong targets / proposed | Median ms | P95 ms | Median with preparation, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy | 95/150 | 8/54 | 171.6 | 305.5 | 379.5 |
+| Stable single order | 126/150 | 3/69 | 148.3 | 225.6 | 368.0 |
+| Stable balanced | 144/150 | 0/84 | 303.9 | 434.2 | 724.0 |
+
+Forcing the reverse presentation changed 36/150 first choices before combining
+the two views. Stable ordering alone hides this sensitivity. Six balanced
+requests exceeded 450 ms. Replacing these with fallback to planning gives
+143/150. A separate 48-case synthetic replay on six new screens yielded
+19, 36 and 47 correct, respectively, with 8, 6 and 0 wrong targets. These
+small replays do not establish safe autonomous operation or control for
+varying GPU load. They do not include speech recognition or desktop latency.
