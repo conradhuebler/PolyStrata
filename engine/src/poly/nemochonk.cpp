@@ -876,6 +876,33 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     float* kc = qc + n * q_channels;
     float* vc = kc + n * k_channels;
     const float* conv_w = fp(B.conv1d);
+    if (rows_step(n)) {
+        // --batch: each row is one token of a sequence of its own, with that sequence's convolution and state.
+        // The projections above and the output gate and projection below take all the rows at once.
+        for (int i = 0; i < n; ++i) {
+            const int s = rows_of_[i].seq;
+            float* const cst = seq_state(s, B.conv_state);
+            float* const gst = seq_state(s, B.gdp_state);
+            float* const qi = qc + (size_t) i * q_channels;
+            float* const ki = kc + (size_t) i * k_channels;
+            float* const vi = vc + (size_t) i * v_channels;
+            nemochonk::gdp_conv3_silu_decode(
+                gdp_q_ + (size_t) i * q_channels, gdp_k_ + (size_t) i * k_channels, gdp_v_ + (size_t) i * v_channels,
+                cst, cst + 3 * q_channels, cst + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
+                conv_w + 4 * (q_channels + k_channels), qi, ki, vi, (int) q_channels, (int) k_channels,
+                (int) v_channels, st_);
+            nemochonk::l2_norm_qk_decode(qi, ki, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d),
+                                         1.0f, st_);
+            nemochonk::gdp_recurrence(qi, ki, vi, gdp_alpha_ + (size_t) i * h, gdp_beta_ + (size_t) i * r * h,
+                                      fp(B.ssm_dt), fp(B.ssm_a), gst, gdp_o_ + (size_t) i * h * v, 1, (int) h,
+                                      (int) d, (int) v, (int) r, 1e-6f, st_);
+        }
+        mark(6);
+        nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
+        lin(B.wo, gdp_out_, ao_, n);
+        mark(8);
+        return;
+    }
     if (n == 1) {
         nemochonk::gdp_conv3_silu_decode(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
@@ -1009,9 +1036,59 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
     lin(B.wo_a, att_, ao_, n);
 }
 
+// --batch: the rows are one token each of different sequences, each at its own position, in that sequence's caches.
+// The projections and the output projection take all the rows at once; the caches and the attention go row by row.
+void Nemochonk::attn_rows(Block& B, int il, int n) {
+    (void) il;
+    const int kv_dim = n_kv_attn_ * head_dim_;
+    const size_t hd = (size_t) n_head_attn_ * (size_t) head_dim_;
+    lin(B.wq_a, xn_, q_, n, xq_);
+    lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+    lin(B.idx_k, xn_, h_, n, xq_);
+    layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
+    layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
+    lin(B.idx_q_b, fo_, idx_q_, n);
+    lin(B.idx_proj, xn_, idx_w_, n, xq_);
+    static const bool idx4_on = [] {
+        const char* v = std::getenv("STRATA_NEMO_IDX4");
+        return !(v && v[0] == '0');
+    }();
+    const float wscale = 1.0f / sqrtf((float) (idx_dim_ * idx_heads_));
+    for (int i = 0; i < n; ++i) {
+        const int s = rows_of_[i].seq;
+        const int64_t pos = rows_of_[i].pos;
+        uint16_t* const kc = (uint16_t*) seq_buf(s, B.k_cache);
+        uint16_t* const vc = (uint16_t*) seq_buf(s, B.v_cache);
+        uint16_t* const ik = (uint16_t*) seq_buf(s, B.idx_keys);
+        store_f16(k_ + (size_t) i * kv_dim, kc, kv_dim, pos, 1, st_);
+        store_f16(v_ + (size_t) i * kv_dim, vc, kv_dim, pos, 1, st_);
+        store_f16(idx_k_ + (size_t) i * idx_dim_, ik, idx_dim_, pos, 1, st_);
+        const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, 1);
+        if (dense < 1) {
+            const float* qi = idx_q_ + (size_t) i * (size_t) idx_heads_ * (size_t) idx_dim_;
+            const float* wi = idx_w_ + (size_t) i * (size_t) idx_heads_;
+            if (idx_heads_ == 4 && idx_dim_ == 128 && idx4_on)
+                nemochonk::idx_score4(qi, wi, ik, score_, opt_.max_context, 1, pos, wscale, st_);
+            else
+                nemochonk::idx_score_f16(qi, wi, ik, score_, opt_.max_context, idx_dim_, idx_heads_, pos, 1, wscale,
+                                         st_);
+            idx_select(score_, opt_.max_context, sel_ + (size_t) i * (size_t) idx_top_k_, idx_top_k_, idx_top_k_, 1,
+                       pos, 1, st_);
+        }
+        nemochonk::attend(q_ + (size_t) i * hd, kc, vc, sel_ + (size_t) i * (size_t) idx_top_k_, idx_top_k_,
+                          idx_top_k_, dense, pos, 1, n_head_attn_, head_dim_, 1.0f / sqrtf((float) head_dim_),
+                          att_ + (size_t) i * hd, att_part_, st_);
+    }
+    lin(B.wo_a, att_, ao_, n);
+}
+
 void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     if (basinkv_on()) {
         attn_basinkv(B, il, n, pos);
+        return;
+    }
+    if (rows_step(n)) {
+        attn_rows(B, il, n);
         return;
     }
     (void) il;

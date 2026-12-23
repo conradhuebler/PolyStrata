@@ -49,6 +49,9 @@ protected:
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+    /// --batch: layer_head() takes the rows of several sequences in one call (rows_of_, seq_state(), seq_buf()).
+    /// BasinKV keeps its per-sequence pools and runs the rows one at a time.
+    bool batch_heads() const override { return opt_.batch > 0 && !basinkv_on(); }
 
 private:
     enum class Mixer { kNone = 0, kGdp, kAttn };
@@ -88,6 +91,9 @@ private:
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
     void attn_store_only(Block& B, int n, int64_t pos);
+    void attn_rows(Block& B, int il, int n);
+    /// True: step() hands layer_head() rows of other sequences than the bound one (or several), each with its own state.
+    bool rows_step(int n) const { return rows_of_ && !(n == 1 && rows_of_[0].seq == bound()); }
     void attn_basinkv(Block& B, int il, int n, int64_t pos);
     void attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out);
     bool basinkv_on() const { return opt_.basinkv; }
