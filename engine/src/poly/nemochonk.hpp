@@ -142,6 +142,8 @@ private:
     bool decode_wrote_hc3_ = false;
     // Decode's batched cached experts and CPU output staging (n == 1).
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
+    float *bat_hid_ = nullptr, *bat_out_ = nullptr, *bat_cpu_dev_ = nullptr;   // 2..63 rows: slots launches, CPU rows
+    void *bat_xq_lat_ = nullptr, *bat_hid_q8_ = nullptr;
     void* dec_hid_q8_ = nullptr;
     void* moe_ev_ = nullptr;
     float *h_dec_log_ = nullptr, *h_dec_lat_ = nullptr, *h_dec_cpu_ = nullptr;   // pinned (hmalloc)

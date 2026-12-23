@@ -608,6 +608,13 @@ void Nemochonk::assign_scratch() {
         dec_out_ = fb((size_t) n_used_ * (size_t) latent_);
         dec_hid_q8_ = (void*) fb(((size_t) n_used_ * kernels::native_q8_1_bytes(n_ff_expert_) + 3) / 4);
         lat_cpu_dev_ = fb((size_t) latent_);
+        // --batch and short prompt tails: the slots launches of up to 32 routes, and the CPU experts' rows
+        const size_t q8l_words = (kernels::native_q8_1_bytes(latent_) * 64 + 3) / 4;
+        bat_xq_lat_ = (void*) fb(q8l_words);
+        bat_hid_ = fb((size_t) kernels::kMmvqSlotsMax * (size_t) n_ff_expert_);
+        bat_hid_q8_ = (void*) fb(((size_t) kernels::kMmvqSlotsMax * kernels::native_q8_1_bytes(n_ff_expert_) + 3) / 4);
+        bat_out_ = fb((size_t) kernels::kMmvqSlotsMax * (size_t) latent_);
+        bat_cpu_dev_ = fb((size_t) std::min<size_t>(n, 64) * (size_t) latent_);
     }
 #endif
 }
@@ -1744,7 +1751,16 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
 
     ck(cudaMemsetAsync(latent_out_, 0, (size_t) n * (size_t) latent_ * sizeof(float), cs(st_)), "latent out");
 
+    // A few rows (--batch's step, the end of a prompt): the cached experts of all the rows go through the slots
+    // launches, up to 32 routes each, as decode's one row does; the CPU's experts read the latent rows meanwhile.
+    struct SmallRoute {
+        int t;
+        int e;
+        float w;
+    };
+    std::vector<SmallRoute> gpu_routes;
     std::vector<CpuExpert> cpu_jobs;
+    gpu_routes.reserve((size_t) n * (size_t) n_used_);
     cpu_jobs.reserve((size_t) n * (size_t) n_used_);
     for (int t = 0; t < n; ++t) {
         for (int k = 0; k < n_used_; ++k) {
@@ -1755,14 +1771,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             if (ui < use_.size()) ++use_[ui];
             if (L.slot[(size_t) e]) {
                 ++stats_.gpu_experts;
-                const uint8_t* up = L.slot[(size_t) e];
-                const uint8_t* down = up + L.gu2();
-                kernels::native_quantize_q8_1(latent_in_ + (size_t) t * latent_, xq_lat_, latent_, 1, st_);
-                kernels::native_mmvq((int) L.gu_type, up, xq_lat_, hid_, latent_, n_ff_expert_, 1, st_);
-                nemochonk::sqrelu_clamp(hid_, hid_, n_ff_expert_, 16.0f, st_);
-                kernels::native_quantize_q8_1(hid_, xq_hid_, n_ff_expert_, 1, st_);
-                kernels::native_mmvq((int) L.d_type, down, xq_hid_, expert_out_, n_ff_expert_, latent_, 1, st_);
-                axpy(expert_out_, w, latent_out_ + (size_t) t * latent_, latent_, true, st_);
+                gpu_routes.push_back({t, e, w});
             } else {
                 ++stats_.cpu_experts;
                 CpuExpert c{};
@@ -1774,22 +1783,63 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             }
         }
     }
-    if (!cpu_jobs.empty()) {
-        std::vector<float> lin_h((size_t) n * (size_t) latent_);
-        ck(cudaMemcpyAsync(lin_h.data(), latent_in_, lin_h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+    const bool small_cpu = !cpu_jobs.empty();
+    if (small_cpu) {
+        ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)),
            "latent input");
-        ck(cudaStreamSynchronize(cs(st_)), "latent input");
-        std::vector<float> lat_cpu((size_t) n * (size_t) latent_, 0.f);
+        ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "latent input");
+    }
+    if (!gpu_routes.empty()) {
+        const size_t q8l = kernels::native_q8_1_bytes(latent_), q8h = kernels::native_q8_1_bytes(n_ff_expert_);
+        for (int r0 = 0; r0 < n; r0 += kernels::kMmvqSlotsMax) {
+            const int m = std::min(kernels::kMmvqSlotsMax, n - r0);
+            kernels::native_quantize_q8_1(latent_in_ + (size_t) r0 * (size_t) latent_,
+                                          (uint8_t*) bat_xq_lat_ + (size_t) r0 * q8l, latent_, m, st_);
+        }
+        for (size_t c0 = 0; c0 < gpu_routes.size(); c0 += (size_t) kernels::kMmvqSlotsMax) {
+            const int cnt = (int) std::min<size_t>((size_t) kernels::kMmvqSlotsMax, gpu_routes.size() - c0);
+            kernels::MmvqSlots up{}, down{};
+            for (int j = 0; j < cnt; ++j) {
+                const SmallRoute& R = gpu_routes[c0 + (size_t) j];
+                up.w[j] = L.slot[(size_t) R.e];
+                up.x[j] = (const uint8_t*) bat_xq_lat_ + (size_t) R.t * q8l;
+                up.y[j] = bat_hid_ + (size_t) j * (size_t) n_ff_expert_;
+            }
+            const bool one_up = cnt > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, cnt, latent_, n_ff_expert_, st_);
+            if (!one_up)
+                for (int j = 0; j < cnt; ++j)
+                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
+            nemochonk::sqrelu_q8_1(bat_hid_, bat_hid_q8_, cnt * n_ff_expert_, 16.0f, st_);
+            for (int j = 0; j < cnt; ++j) {
+                const SmallRoute& R = gpu_routes[c0 + (size_t) j];
+                down.w[j] = (const uint8_t*) L.slot[(size_t) R.e] + L.gu2();
+                down.x[j] = (const uint8_t*) bat_hid_q8_ + (size_t) j * q8h;
+                down.y[j] = bat_out_ + (size_t) j * (size_t) latent_;
+            }
+            const bool one_down =
+                cnt > 1 && kernels::native_mmvq_slots((int) L.d_type, down, cnt, n_ff_expert_, latent_, st_);
+            if (!one_down)
+                for (int j = 0; j < cnt; ++j)
+                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
+                                         st_);
+            for (int j = 0; j < cnt; ++j) {
+                const SmallRoute& R = gpu_routes[c0 + (size_t) j];
+                axpy(bat_out_ + (size_t) j * (size_t) latent_, R.w, latent_out_ + (size_t) R.t * (size_t) latent_,
+                     latent_, true, st_);
+            }
+        }
+    }
+    if (small_cpu) {
+        const size_t nl = (size_t) n * (size_t) latent_;
+        ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "latent input");
+        std::fill(h_prompt_out_, h_prompt_out_ + nl, 0.f);
         strata::poly::cpu_experts(*workers_, cpu_jobs.data(), (int) cpu_jobs.size(), n, (int) L.gu_type,
-                                  (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, lin_h.data(), 16.0f, false,
-                                  lat_cpu.data(), nullptr, nullptr, nullptr, 0.f, 0.f, true);
-        std::vector<float> lat_dev((size_t) n * (size_t) latent_);
-        ck(cudaMemcpyAsync(lat_dev.data(), latent_out_, lat_dev.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-           "latent out");
-        ck(cudaStreamSynchronize(cs(st_)), "latent out");
-        for (size_t i = 0; i < lat_dev.size(); ++i) lat_dev[i] += lat_cpu[i];
-        ck(cudaMemcpyAsync(latent_out_, lat_dev.data(), lat_dev.size() * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
-           "latent out");
+                                  (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_prompt_in_, 16.0f, false,
+                                  h_prompt_out_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
+        ck(cudaMemcpyAsync(bat_cpu_dev_, h_prompt_out_, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+           "latent cpu");
+        axpy(bat_cpu_dev_, 1.0f, latent_out_, (int) nl, true, st_);
     }
     rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
     lin(B.latent_up, latent_out_, h_, n);
