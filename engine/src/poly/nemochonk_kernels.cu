@@ -411,10 +411,8 @@ template <bool DENSE>
 __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, const uint16_t* __restrict__ kc,
                                                 const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel,
                                                 int sel_stride, int top_k, long long pos, int rows, int n_head,
-                                                int head_dim, float scale, float* __restrict__ out) {
-    const int t = (int) blockIdx.x;
-    const int h = (int) blockIdx.y;
-    const int lane = (int) threadIdx.x;
+                                                int head_dim, float scale, float* __restrict__ out, int t, int h,
+                                                int lane) {
     if (t >= rows || h >= n_head) return;
     const size_t dim = (size_t) head_dim;
     float qv[8];
@@ -495,15 +493,25 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
     *reinterpret_cast<float4*>(orow + 4) = make_float4(acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
 }
 
-__global__ void attend_kernel_dense(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel,
-                                    int sel_stride, int top_k, long long pos, int rows, int n_head, int head_dim,
-                                    float scale, float* out) {
-    attend_row_impl<true>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out);
+// A block is kAttendWarps warps, each one (row, head) on its own as before: more warps on a multiprocessor to hide
+// the latency of the key loads, the same arithmetic.
+constexpr int kAttendWarps = 4;
+__global__ void __launch_bounds__(kAttendWarps * kWarp)
+    attend_kernel_dense(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride,
+                        int top_k, long long pos, int rows, int n_head, int head_dim, float scale, float* out) {
+    const int id = (int) blockIdx.x * kAttendWarps + (int) threadIdx.x / kWarp;
+    attend_row_impl<true>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out, id / n_head,
+                          id % n_head, (int) threadIdx.x & (kWarp - 1));
 }
-__global__ void attend_kernel_sparse(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel,
-                                     int sel_stride, int top_k, long long pos, int rows, int n_head, int head_dim,
-                                     float scale, float* out) {
-    attend_row_impl<false>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out);
+__global__ void __launch_bounds__(kAttendWarps * kWarp)
+    attend_kernel_sparse(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride,
+                         int top_k, long long pos, int rows, int n_head, int head_dim, float scale, float* out) {
+    const int id = (int) blockIdx.x * kAttendWarps + (int) threadIdx.x / kWarp;
+    attend_row_impl<false>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out, id / n_head,
+                           id % n_head, (int) threadIdx.x & (kWarp - 1));
+}
+static inline unsigned attend_blocks(int rows, int n_head) {
+    return (unsigned) (((long long) rows * n_head + kAttendWarps - 1) / kAttendWarps);
 }
 
 // Generic head_dim (multiple of 32, up to 256): lane reads strided values.
@@ -1504,22 +1512,20 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     dim3 grid((unsigned) rows, (unsigned) n_head);
     if (head_dim == 256) {
         if (dense_rows >= rows)
-            attend_kernel_dense<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
+            attend_kernel_dense<<<attend_blocks(rows, n_head), kAttendWarps * kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
                                                        head_dim, scale, out);
         else if (dense_rows == 0)
-            attend_kernel_sparse<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
+            attend_kernel_sparse<<<attend_blocks(rows, n_head), kAttendWarps * kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
                                                         head_dim, scale, out);
         else {
             // Mixed dense/sparse rows: dispatch each row subset separately.
             if (dense_rows > 0) {
-                dim3 gd((unsigned) dense_rows, (unsigned) n_head);
-                attend_kernel_dense<<<gd, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, dense_rows,
+                attend_kernel_dense<<<attend_blocks(dense_rows, n_head), kAttendWarps * kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, dense_rows,
                                                          n_head, head_dim, scale, out);
             }
             const int sparse_rows = rows - dense_rows;
             if (sparse_rows > 0) {
-                dim3 gs((unsigned) sparse_rows, (unsigned) n_head);
-                attend_kernel_sparse<<<gs, kWarp, 0, s>>>(
+                attend_kernel_sparse<<<attend_blocks(sparse_rows, n_head), kAttendWarps * kWarp, 0, s>>>(
                     q + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim, k_cache, v_cache,
                     sel + (size_t) dense_rows * (size_t) sel_stride, sel_stride, top_k, at + dense_rows, sparse_rows,
                     n_head, head_dim, scale, out + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim);
