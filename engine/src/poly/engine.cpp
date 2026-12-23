@@ -11959,6 +11959,11 @@ void Engine::save_state(uint8_t* dst) {
 }
 
 void Engine::save_raw_state(uint8_t* dst) {
+    save_raw_state_local(dst);
+    if (next_) next_->save_raw_state(dst + card_raw_state_bytes());
+}
+
+void Engine::save_raw_state_local(uint8_t* dst) {
     OnCard here(device_, split_);
     heal_draft_gap();
     const size_t raw_bytes = card_raw_state_bytes();
@@ -11974,7 +11979,6 @@ void Engine::save_raw_state(uint8_t* dst) {
     save_last(h_state_);
     sync_st("save state");
     state_out(h_state_, dst);
-    if (next_) next_->save_raw_state(dst + raw_bytes);
 }
 
 void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const {
@@ -24675,7 +24679,10 @@ struct Engine::StagePipe {
     struct Item {
         int at = 0, m = 0;
         int64_t pos = 0;
+        int mark = -1;   ///< the checkpoint this call ends at: each card saves its part of the state behind the call
     };
+    const Mark* marks = nullptr;
+    std::vector<size_t> off;   ///< a card's part of a checkpoint's state, after the cards before it
     std::vector<Engine*> st;
     int S = 0, n_calls = 0, cap = 0;
     const int32_t* tokens = nullptr;
@@ -24695,9 +24702,12 @@ struct Engine::StagePipe {
     std::exception_ptr err;
     std::vector<std::thread> th;
 
-    StagePipe(Engine* head, const std::vector<Call>& calls, const int32_t* toks) : tokens(toks) {
+    StagePipe(Engine* head, const std::vector<Call>& calls, const int32_t* toks, const Mark* mks)
+        : marks(mks), tokens(toks) {
         for (Engine* e = head; e; e = e->next_.get()) st.push_back(e);
         S = (int) st.size();
+        off.assign((size_t) S, 0);
+        for (int k = 1; k < S; ++k) off[(size_t) k] = off[(size_t) k - 1] + st[(size_t) k - 1]->card_raw_state_bytes();
         n_calls = (int) calls.size();
         items.resize((size_t) n_calls);
         for (const Call& c : calls) cap = std::max(cap, c.m);
@@ -24743,8 +24753,10 @@ struct Engine::StagePipe {
     void work(int k) {
         Engine* e = st[(size_t) k];
         try {
+            static const bool trace = std::getenv("STRATA_PF_TRACE") != nullptr;
             for (int c = 0; c < n_calls; ++c) {
                 Item it;
+                const auto w0 = std::chrono::steady_clock::now();
                 {
                     std::unique_lock<std::mutex> lk(mu);
                     cv.wait(lk, [&] {
@@ -24760,7 +24772,13 @@ struct Engine::StagePipe {
                     e->h_pass_ = ring[(size_t) k][(size_t) (c % R)];
                     e->h_pass_rows_ = cap;
                 }
+                const auto w1 = std::chrono::steady_clock::now();
                 e->eval(tokens + it.at, it.m, false);
+                if (it.mark >= 0 && marks[it.mark].state) e->save_raw_state_local(marks[it.mark].state + off[(size_t) k]);
+                if (trace)
+                    std::fprintf(stderr, "PFTRACE stage %d call %d wait %.1f ms eval %.1f ms\n", k, c,
+                                 std::chrono::duration<double, std::milli>(w1 - w0).count(),
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w1).count());
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     ++done[(size_t) k];
@@ -24788,10 +24806,10 @@ struct Engine::StagePipe {
         if (fail) throw std::runtime_error("read: the pipeline stopped");
         return ring[0][(size_t) (c % R)];
     }
-    void post(int c, int at, int m, int64_t pos) {
+    void post(int c, int at, int m, int64_t pos, int mark) {
         {
             std::lock_guard<std::mutex> lk(mu);
-            items[(size_t) c] = {at, m, pos};
+            items[(size_t) c] = {at, m, pos, mark};
             done[0] = c + 1;
         }
         cv.notify_all();
@@ -25756,15 +25774,32 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         } settle{aside_.get()};
         std::unique_ptr<StagePipe> pipe;   // STRATA_POLY_PREFILL_PIPE=1: the cards after this one work at once
+        const auto pf_t0 = std::chrono::steady_clock::now();
         if (prefill_pipe_on() && next_ && !pass_ && n_calls >= 2 && carry_rows() == 0 && !draft_)
-            pipe = std::make_unique<StagePipe>(this, calls_, tokens);
+            pipe = std::make_unique<StagePipe>(this, calls_, tokens, marks);
+        if (pipe && std::getenv("STRATA_PF_TRACE"))
+            std::fprintf(stderr, "PFTRACE pipe set up %.1f ms (%d calls)\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count(), n_calls);
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
             if (next_ && pipe) {
+                static const bool trace = std::getenv("STRATA_PF_TRACE") != nullptr;
+                const auto t0 = std::chrono::steady_clock::now();
                 run(tokens + call.at, call.m);
-                hand_off(call.m, pipe->reserve(c));
+                const auto t1 = std::chrono::steady_clock::now();
+                float* slot = pipe->reserve(c);
+                const auto t2 = std::chrono::steady_clock::now();
+                hand_off(call.m, slot);
+                const auto t3 = std::chrono::steady_clock::now();
                 if (split_elastic_) fold_stage_use_and_rank(0);
-                pipe->post(c, call.at, call.m, pos_);
+                const auto t4 = std::chrono::steady_clock::now();
+                if (trace)
+                    std::fprintf(stderr, "PFTRACE head call %d run %.1f ms reserve %.1f ms hand_off %.1f ms fold %.1f ms\n", c,
+                                 std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                                 std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                                 std::chrono::duration<double, std::milli>(t3 - t2).count(),
+                                 std::chrono::duration<double, std::milli>(t4 - t3).count());
+                pipe->post(c, call.at, call.m, pos_, call.mark);
                 pos_ += call.m;
                 draft_pos_ = pos_;
                 stats_.tokens += call.m;
@@ -25811,9 +25846,19 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 aside_->start(state_copy);
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
-                if (pipe) pipe->drain(c);
-                behind.wait();
-                save_raw_state(marks[call.mark].state);
+                if (pipe) {   // the first card's part now, the others' behind their own call
+                    save_raw_state_local(marks[call.mark].state);
+                } else {
+                    behind.wait();
+                    save_raw_state(marks[call.mark].state);
+                }
+            }
+            if (pipe && std::getenv("STRATA_PF_TRACE")) {
+                static auto prev = std::chrono::steady_clock::now();
+                const auto now = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "PFTRACE head iter %d since last %.1f ms\n", c,
+                             std::chrono::duration<double, std::milli>(now - prev).count());
+                prev = now;
             }
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
                 if (pipe) pipe->stop();
@@ -25823,9 +25868,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (pipe) {
+            const auto pf_t1 = std::chrono::steady_clock::now();
             pipe->drain(n_calls - 1);
             pipe->stop();
             pipe->rethrow();
+            if (std::getenv("STRATA_PF_TRACE"))
+                std::fprintf(stderr, "PFTRACE read loop %.1f ms, drain after the head's last call %.1f ms\n",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count(),
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t1).count());
         }
         behind.wait();
         settle.now();

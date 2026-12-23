@@ -2173,6 +2173,7 @@ protected:
     bool no_chain_ = false;
     static bool prefill_pipe_on();
     void hand_off(int n, float* h);
+    void save_raw_state_local(uint8_t* dst);   ///< save_raw_state() of this card's part only
     struct StagePipe;
     int h_pass_rows_ = 0;
     mutable Stats all_stats_;             ///< stats() of every card's engine together
