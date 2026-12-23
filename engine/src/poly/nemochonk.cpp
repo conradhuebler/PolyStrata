@@ -588,7 +588,14 @@ void Nemochonk::assign_scratch() {
             idx_q_ = fb(n * (size_t) idx_heads_ * (size_t) idx_dim_);
             idx_w_ = fb(n * (size_t) idx_heads_);
             sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
-            score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
+            // Indexer scores a prompt chunk's rows at a time, and idx_select is one block a row: 16 rows left most
+            // of the multiprocessors idle.  Rows are independent, so the chunk may be wider without changing a bit;
+            // STRATA_NEMO_SCORE_ROWS sets it, the buffer (rows * max_context floats) stays under 128 MiB.
+            size_t want_rows = 128;
+            if (const char* v = std::getenv("STRATA_NEMO_SCORE_ROWS")) want_rows = (size_t) std::max(1, std::atoi(v));
+            const size_t room = ((size_t) 128 << 20) / (sizeof(float) * (size_t) std::max(1, (int) opt_.max_context));
+            want_rows = std::min(want_rows, std::max<size_t>(16, room));
+            score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, want_rows));
             score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
         }
     }
