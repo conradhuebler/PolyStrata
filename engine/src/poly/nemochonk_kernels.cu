@@ -226,6 +226,10 @@ __global__ void __launch_bounds__(256)
                           const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out, int rows,
                           int heads, int dim, int v_dim, int r, float* __restrict__ snap, size_t snap_stride,
                           unsigned snaps) {
+    // Every warp owns two state columns and runs on its own: its lanes hold the k and q values of the update in the
+    // layout the state has (index lane + k * kWarp), so there is no shared memory and no barrier, and the next
+    // update's operands are loaded while this one is computed.  The arithmetic is the same operations in the same
+    // order as before.
     const int nw = (int) (blockDim.x / kWarp);
     const int cols_per_block = nw * 2;
     const int cols_per_head = (v_dim + cols_per_block - 1) / cols_per_block;
@@ -235,9 +239,6 @@ __global__ void __launch_bounds__(256)
     const int lane = (int) threadIdx.x & (kWarp - 1);
     if (h >= heads || j0 >= v_dim) return;
     const bool has1 = j1 < v_dim;
-    extern __shared__ float sh[];
-    float* qs = sh;                  // dim
-    float* ks = sh + dim;            // dim, reused per update
 
     const size_t k_row = (size_t) heads * dim;
     const size_t v_row = (size_t) heads * v_dim;
@@ -250,67 +251,111 @@ __global__ void __launch_bounds__(256)
         c1[k] = has1 ? col1[lane + k * kWarp] : 0.0f;
     }
 
-    for (int t = 0; t < rows; ++t) {
-        for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
-            qs[i] = qn[(size_t) t * k_row + (size_t) h * dim + i];
-        __syncthreads();
-        float g0 = 0.0f;
-        if (lane == 0) g0 = expf(softplusf(alpha[(size_t) t * heads + h] + dt[h]) * ssm_a[h]);
-        g0 = __shfl_sync(0xffffffffu, g0, 0);
-        for (int u = 0; u < r; ++u) {
-            for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
-                ks[i] = kn[((size_t) t * r + (size_t) u) * k_row + (size_t) h * dim + i];
-            __syncthreads();
-            const float decay = u == 0 ? g0 : 1.0f;
-            float bt = 0.0f;
-            if (lane == 0)
-                bt = 1.0f / (1.0f + expf(-beta[((size_t) t * r + (size_t) u) * heads + h]));
-            bt = __shfl_sync(0xffffffffu, bt, 0);
-            float sk0 = 0.0f, sk1 = 0.0f;
+    const int steps = rows * r;
+    if (steps <= 0) {
 #pragma unroll
-            for (int k = 0; k < PER; ++k) {
-                const int i = lane + k * kWarp;
-                sk0 += c0[k] * decay * ks[i];
-                sk1 += c1[k] * decay * ks[i];
-            }
-            sk0 = warp_sum(sk0);
-            sk1 = warp_sum(sk1);
-            const size_t vat = ((size_t) t * r + (size_t) u) * v_row + (size_t) h * v_dim + (size_t) j0;
-            const float v0 = vv[vat];
-            const float v1 = has1 ? vv[vat + 1] : 0.0f;
-            const float d0 = (v0 - sk0) * bt;
-            const float d1 = (v1 - sk1) * bt;
-            float o0 = 0.0f, o1 = 0.0f;
+        for (int k = 0; k < PER; ++k) {
+            col0[lane + k * kWarp] = c0[k];
+            if (has1) col1[lane + k * kWarp] = c1[k];
+        }
+        return;
+    }
+    float qs[PER], ks[PER], qn_[PER], kn_[PER];
+    float a_cur = 0.0f, a_nxt = 0.0f;
+    float v0c, v1c, b_cur, v0n = 0.0f, v1n = 0.0f, b_nxt = 0.0f;
+    // step 0 and row 0
+    {
+        const size_t kb = (size_t) h * dim;
 #pragma unroll
-            for (int k = 0; k < PER; ++k) {
-                const int i = lane + k * kWarp;
-                c0[k] = c0[k] * decay + ks[i] * d0;
-                c1[k] = c1[k] * decay + ks[i] * d1;
-                if (u == r - 1) {
-                    o0 += c0[k] * qs[i];
-                    o1 += c1[k] * qs[i];
-                }
+        for (int k = 0; k < PER; ++k) {
+            qs[k] = qn[kb + lane + k * kWarp];
+            ks[k] = kn[kb + lane + k * kWarp];
+        }
+        a_cur = alpha[h];
+        const size_t vat = (size_t) h * v_dim + (size_t) j0;
+        v0c = vv[vat];
+        v1c = has1 ? vv[vat + 1] : 0.0f;
+        b_cur = beta[h];
+    }
+    int t = 0, u = 0;
+    float g0 = expf(softplusf(a_cur + dt[h]) * ssm_a[h]);
+    for (int st = 0; st < steps; ++st) {
+        // operands of the next update
+        const int nu = u + 1 == r ? 0 : u + 1;
+        const int nt = u + 1 == r ? t + 1 : t;
+        const bool more = st + 1 < steps;
+        if (more) {
+            const size_t ns = (size_t) st + 1;
+            const size_t kb = ns * k_row + (size_t) h * dim;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) kn_[k] = kn[kb + lane + k * kWarp];
+            const size_t vat = ns * v_row + (size_t) h * v_dim + (size_t) j0;
+            v0n = vv[vat];
+            v1n = has1 ? vv[vat + 1] : 0.0f;
+            b_nxt = beta[ns * (size_t) heads + (size_t) h];
+            if (nt != t) {
+                const size_t qb = (size_t) nt * k_row + (size_t) h * dim;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) qn_[k] = qn[qb + lane + k * kWarp];
+                a_nxt = alpha[(size_t) nt * heads + (size_t) h];
             }
+        }
+        const float decay = u == 0 ? g0 : 1.0f;
+        const float bt = 1.0f / (1.0f + expf(-b_cur));
+        float sk0 = 0.0f, sk1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            sk0 += c0[k] * decay * ks[k];
+            sk1 += c1[k] * decay * ks[k];
+        }
+        sk0 = warp_sum(sk0);
+        sk1 = warp_sum(sk1);
+        const float d0 = (v0c - sk0) * bt;
+        const float d1 = (v1c - sk1) * bt;
+        float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            c0[k] = c0[k] * decay + ks[k] * d0;
+            c1[k] = c1[k] * decay + ks[k] * d1;
             if (u == r - 1) {
-                o0 = warp_sum(o0);
-                o1 = warp_sum(o1);
-                if (lane == 0) {
-                    const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
-                    out[oat] = o0;
-                    if (has1) out[oat + 1] = o1;
-                }
-                if (snap && (snaps & (1u << t))) {
-                    const int slot = __popc(snaps & ((1u << t) - 1u));
-                    float* sd0 = snap + (size_t) slot * snap_stride + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
-                    float* sd1 = sd0 + dim;
+                o0 += c0[k] * qs[k];
+                o1 += c1[k] * qs[k];
+            }
+        }
+        if (u == r - 1) {
+            o0 = warp_sum(o0);
+            o1 = warp_sum(o1);
+            if (lane == 0) {
+                const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
+                out[oat] = o0;
+                if (has1) out[oat + 1] = o1;
+            }
+            if (snap && (snaps & (1u << t))) {
+                const int slot = __popc(snaps & ((1u << t) - 1u));
+                float* sd0 = snap + (size_t) slot * snap_stride + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
+                float* sd1 = sd0 + dim;
 #pragma unroll
-                    for (int k = 0; k < PER; ++k) {
-                        sd0[lane + k * kWarp] = c0[k];
-                        if (has1) sd1[lane + k * kWarp] = c1[k];
-                    }
+                for (int k = 0; k < PER; ++k) {
+                    sd0[lane + k * kWarp] = c0[k];
+                    if (has1) sd1[lane + k * kWarp] = c1[k];
                 }
             }
-            __syncthreads();
+        }
+        // rotate
+        if (more) {
+#pragma unroll
+            for (int k = 0; k < PER; ++k) ks[k] = kn_[k];
+            v0c = v0n;
+            v1c = v1n;
+            b_cur = b_nxt;
+            if (nt != t) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k) qs[k] = qn_[k];
+                a_cur = a_nxt;
+                g0 = expf(softplusf(a_cur + dt[h]) * ssm_a[h]);
+            }
+            t = nt;
+            u = nu;
         }
     }
 #pragma unroll
@@ -1350,14 +1395,14 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
                     float* snap, size_t snap_stride, unsigned snaps) {
     (void) eps;
-    const int nw = 8;
+    const int nw = 2;   // a warp runs a pair of state columns by itself; small blocks spread over the cards' SMs
     const int cols_per_head = (v_dim + nw * 2 - 1) / (nw * 2);
     const unsigned blocks = (unsigned) (heads * cols_per_head);
-    const size_t sh = (size_t) 2 * (size_t) dim * sizeof(float);
-    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    const size_t sh = 0;
+    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, nw * 32, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, nw * 32, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, nw * 32, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, nw * 32, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
     else throw std::runtime_error("nemochonk gdp_recurrence: unsupported state dim " + std::to_string(dim));
     check_launch("gdp_recurrence");
 }
