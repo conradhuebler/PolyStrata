@@ -25879,6 +25879,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         behind.wait();
         settle.now();
+        if (std::getenv("STRATA_PF_HASH") && next_) {   // test aid: a checksum of each checkpoint's state, a card at a time
+            for (int j = 0; j < n_marks; ++j) {
+                if (!marks[j].state) continue;
+                size_t o = 0;
+                for (Engine* e = this; e; e = e->next_.get()) {
+                    const size_t len = e->card_raw_state_bytes();
+                    uint64_t hsh = 1469598103934665603ull;
+                    for (size_t i = 0; i < len; ++i) hsh = (hsh ^ marks[j].state[o + i]) * 1099511628211ull;
+                    std::fprintf(stderr, "PFHASH mark %d at %d card %d bytes %zu hash %016llx\n", j, marks[j].at,
+                                 (int) (&*e == this ? 0 : 1), len, (unsigned long long) hsh);
+                    o += len;
+                }
+            }
+        }
         return true;
     }
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
