@@ -1594,12 +1594,14 @@ public:
     /// When `captured_new` is non-null, it is set to true ONLY when a brand-new auto-prefix entry (or an unpersisted
     /// lazy entry) is captured.  When `existing_disk_path` is non-null, it receives any already-attached disk path.
     Restored pin_auto_prefix(int64_t at, bool* captured_new = nullptr, std::string* existing_disk_path = nullptr,
-                             bool* matched_explicit_pin = nullptr) {
+                             bool* matched_explicit_pin = nullptr, bool short_decision = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (captured_new) *captured_new = false;
         if (existing_disk_path) existing_disk_path->clear();
         if (matched_explicit_pin) *matched_explicit_pin = false;
-        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < o_.auto_prefix_min) return Restored::other;
+        // Explicit short decision requests share the same bounded, token-matched LRU.
+        const int64_t minimum = short_decision ? 16 : o_.auto_prefix_min;
+        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < minimum) return Restored::other;
         Slot& s = cur();
         if (len(s) < at) return Restored::other;
         for (int64_t i = 0; i < at; ++i)

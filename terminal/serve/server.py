@@ -4078,6 +4078,9 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
+                # A co-read follower gets final logits only, without intermediate KV marks.
+                if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
+                    continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > co_tok_lim:
                     continue
                 slot = self.pick_slot(prompt)
@@ -4455,9 +4458,10 @@ class StrataEngine:
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
-            k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
-            k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
-            k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
+                k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+                k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
+                k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
             if getattr(cancel, "_strata_decision", None) is not None:
                 k0 += cancel._strata_decision.wire()
             return k0
@@ -5689,12 +5693,13 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
-        keys = (self.sampling_keys(
-                    {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-                    hy4=hy4, split=split)
-                + ("" if hy4 else self.turn_key(ids))
-                + ("" if embeddings else self.prefix_key(sampling, ids))
-                + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+        keys = self.sampling_keys(
+            {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
+            hy4=hy4, split=split)
+        if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
+            keys += "" if hy4 else self.turn_key(ids)
+            keys += "" if embeddings else self.prefix_key(sampling, ids)
+            keys += "" if embeddings else self.extra_marks_key(sampling, ids)
         if getattr(cancel, "_strata_decision", None) is not None:
             keys += cancel._strata_decision.wire()
         self._note_cvec(0 if " cvec=0" in keys else 1)
@@ -16415,6 +16420,11 @@ def make_handler(svc: Service):
                     if (getattr(svc.engine, "info", None) or {}).get("decision") != 1 or max_new != 1:
                         raise decision_api.DecisionError("a decision-enabled strata-poly engine is required")
                     decision.bind(svc.tok)
+                    if decision.field is not None:
+                        if svc.engine.info.get("decision_kv") != 1:
+                            raise decision_api.DecisionError(
+                                "decision KV requires an updated engine, --shared-prefix-mib and >=3 checkpoints")
+                        ids = decision.checkpoints(svc.tok, ids)
                 pin_resolved = req.pop("_strata_pin_resolved", None)
                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
                 if pin_resolved is not None and pin_resolved["prefill_only"]:

@@ -2564,6 +2564,9 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "decision_kv") {
+            if (decision.cache || (std::strcmp(v, "1") && std::strcmp(v, "2"))) return false;
+            decision.cache = v[0] - '0';
         } else if (key == "decision_ids") {
             if (!decision.parse(v, tok.data() + tok.size(), vocab)) return false;
         } else if (key == "logit_bias") {
@@ -3650,6 +3653,7 @@ int serve(Session& ss) {
     Engine& engine = ss.engine;
     const char* mode = std::getenv("STRATA_DECISION_MODE");
     const bool decision_enabled = mode && std::strcmp(mode, "1") == 0;
+    const bool decision_kv = decision_enabled && ss.flags.o.auto_prefix_mib > 0 && ss.flags.o.checkpoints >= 3;
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -3681,7 +3685,8 @@ int serve(Session& ss) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
-                decision_enabled ? " decision=1" : "", (long long) ss.kept.pinned_tokens(),
+                decision_kv ? " decision=1 decision_kv=1" : (decision_enabled ? " decision=1" : ""),
+                (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
@@ -6026,6 +6031,10 @@ int serve(Session& ss) {
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(), &bin_ids) ||
+            (decision.cache && (!decision_kv || decision.ids.empty() || req_ephemeral ||
+                                prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
+                                turn_at < prefix_at || turn_at >= (int64_t) ids.size() ||
+                                (decision.cache == 2 && (prefix_at + 1 != (int64_t) ids.size() || turn_at != prefix_at)))) ||
             (!decision.ids.empty() && (!decision_enabled || max_new != 1 || admit_max > 1 ||
                                        req_prefill_only || line.rfind("GENI ", 0) == 0))) {
             std::printf("ERR bad request\n");
@@ -6156,7 +6165,8 @@ int serve(Session& ss) {
         bool co_ok = false;   // and the BCO prompts went with it: their last tokens go in a step after its BADM
         // A BGEN whose slot holds its whole prompt, read with another's and its last token in the step after that
         // (Slot::first), reads nothing: its first token is picked from what that step left
-        const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
+        // A co-read slot has only final logits. KV requests need intermediate checkpoints too.
+        const bool ahead = !decision.cache && admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
         int64_t resumed_yielded_unread = 0;
         size_t yielded_slot = slots.size();
@@ -6243,6 +6253,18 @@ int serve(Session& ss) {
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
                       try {
+                        if (decision.cache) {
+                            // Preserve the static base and most recent open transcript. A later resume()
+                            // clones a matching snapshot (KV rows + recurrent state), never just raw KV.
+                            // Never persist these application breakpoints via the shared-prefix disk path.
+                            const auto snapshot = [&](int64_t at) {
+                                return ss.kept.pin_auto_prefix(at, nullptr, nullptr, nullptr, true) ==
+                                       Conversations<Engine>::Restored::ok;
+                            };
+                            decision.captured = snapshot(prefix_at);
+                            if (turn_at > prefix_at) (void) snapshot(turn_at);
+                            return;
+                        }
                         ss.drain_completed_prefix_saves();
                         auto try_auto_pin = [&](int64_t at) -> bool {
                             bool captured_new = false;
@@ -6333,7 +6355,7 @@ int serve(Session& ss) {
                     continue;
                 }
                 ss.kept.mark_cur_ephemeral(req_ephemeral);
-                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                if (!decision.cache && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
                     pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }

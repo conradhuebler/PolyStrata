@@ -13,6 +13,9 @@ namespace strata::poly {
 
 struct Decision {
     std::vector<int32_t> ids;
+    // 0 = ordinary score, 1 = branch and score, 2 = prepare the base only.
+    int cache = 0;
+    bool captured = false;
 
     bool parse(const char* begin, const char* end, int vocab) {
         if (!ids.empty()) return false;
@@ -30,6 +33,10 @@ struct Decision {
 
     // A single line before DONE, no T line. Reject the entire row on bad data.
     void emit(const float* row, int vocab) const {
+        if (cache == 2) {
+            std::puts(captured ? "DS prepared" : "DS uncached");
+            return;
+        }
         for (int32_t id : ids) {
             if (!row || id < 0 || id >= vocab || !std::isfinite(row[id])) {
                 std::puts("DS invalid");

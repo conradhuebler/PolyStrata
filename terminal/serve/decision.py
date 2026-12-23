@@ -3,6 +3,7 @@ model's original next-token head. No classifier weights or generation needed.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import string
@@ -37,8 +38,23 @@ class Choice:
         if set(question) != {"type", "instructions", "criteria"} or not _text(question.get("instructions")):
             raise ValueError("choice requires instructions and criteria")
         options = req.get("options", {})
-        if not isinstance(options, dict) or set(options) - {"raw_logits"}:
-            raise ValueError("only options.raw_logits is supported")
+        if not isinstance(options, dict) or set(options) - {"raw_logits", "kv_cache"}:
+            raise ValueError("expected options.raw_logits or options.kv_cache")
+        self.base = self.tip = 0
+        self.field = None
+        self.prepare = self.prepared = False
+        if "kv_cache" in options:
+            kv = options["kv_cache"]
+            if not isinstance(kv, dict) or set(kv) - {"field", "prepare"}:
+                raise ValueError("kv_cache requires a field and optional prepare flag")
+            self.field = kv.get("field")
+            self.prepare = kv.get("prepare", False)
+            state = req["state"]
+            if (not _text(self.field) or not isinstance(self.prepare, bool) or not isinstance(state, dict)
+                    or not isinstance(state.get(self.field), str)):
+                raise ValueError("kv_cache.field must name a string in state and prepare must be boolean")
+            if self.prepare and state[self.field]:
+                raise ValueError("prepare requires an empty incremental field")
         self.raw = options.get("raw_logits", False)
         if not isinstance(self.raw, bool):
             raise ValueError("raw_logits must be boolean")
@@ -76,13 +92,55 @@ class Choice:
             raise ValueError("choice labels must have distinct token ids")
         self.ids = tuple(ids)
 
+    def checkpoints(self, tokenizer, prompt):
+        """Find whole-token breakpoints in the exact templated prompt, including JSON escaping."""
+        if self.field is None:
+            return prompt
+        if not hasattr(tokenizer, "token_bytes"):
+            raise ValueError("incremental decisions require reversible token bytes")
+        ends = []
+        rendered = bytearray()
+        for token in prompt:
+            rendered.extend(tokenizer.token_bytes(token))
+            ends.append(len(rendered))
+        state = encode_json(self.state).encode()
+        offset = rendered.rfind(state)
+        if offset < 0:
+            raise ValueError("cannot locate the serialized state in the model prompt")
+        # Keep the static mark before the closing quote of the field name: the next
+        # punctuation can merge into a different BPE token for an empty string.
+        prior = {}
+        for key, value in self.state.items():
+            if key == self.field:
+                break
+            prior[key] = value
+        key_end = len((encode_json(prior)[:-1] + ("," if prior else "") + encode_json(self.field)[:-1]).encode())
+        text_end = key_end + 2 + len(encode_json(self.state[self.field]).encode()) - 1
+        self.base = bisect.bisect_right(ends, offset + key_end)
+        self.tip = self.base if self.prepare else bisect.bisect_right(ends, offset + text_end)
+        if not 16 <= self.base <= self.tip < len(prompt):
+            raise ValueError("no usable decision cache boundary")
+        # One lookahead token lets GEN checkpoint its final input position. It is
+        # neither part of the saved prefix nor ever returned as a prediction.
+        return prompt[:self.base + 1] if self.prepare else prompt
+
     def wire(self):
         if not self.ids:
             raise DecisionError("choice labels not bound")
-        return " decision_ids=" + ",".join(map(str, self.ids))
+        keys = " decision_ids=" + ",".join(map(str, self.ids))
+        if self.field is not None:
+            if not self.base:
+                raise DecisionError("missing decision cache boundaries")
+            keys += f" decision_kv={2 if self.prepare else 1} prefix_at={self.base} turn_at={self.tip}"
+        return keys
 
     def accept(self, line):
         # Keep draining DONE/BADM even when an engine row is malformed.
+        if self.prepare:
+            if line.strip() != "DS prepared" or self.prepared:
+                self.invalid = True
+            self.prepared = True
+            return
         try:
             fields = [item.split(":") for item in line.split()[1:]]
             ids = tuple(int(i) for i, _ in fields)
@@ -95,6 +153,11 @@ class Choice:
             self.invalid = True
 
     def response(self, chat):
+        if self.prepare:
+            if self.invalid or not self.prepared or chat["usage"]["completion_tokens"] != 0:
+                raise DecisionError("could not snapshot the base within the shared prefix budget")
+            return {"model": chat["model"], "prepared": True, "base_tokens": self.base,
+                    "usage": chat["usage"], "timings": chat.get("timings", {})}
         if self.invalid or self.row is None or chat["usage"]["completion_tokens"] != 0:
             raise DecisionError("engine returned no complete decision row")
         peak = max(self.row)
@@ -108,5 +171,9 @@ class Choice:
                   "margin": probs[best] - probs[second]}
         if self.raw:
             result["logits"] = dict(zip(self.names, self.row))
-        return {"model": chat["model"], "answers": {self.name: result}, "usage": chat["usage"],
-                "timings": chat.get("timings", {})}
+        response = {"model": chat["model"], "answers": {self.name: result}, "usage": chat["usage"],
+                    "timings": chat.get("timings", {})}
+        if self.field is not None:
+            response["kv_cache"] = {"base_tokens": self.base, "transcript_end": self.tip,
+                                    "reused_tokens": response["timings"].get("cache_n")}
+        return response
