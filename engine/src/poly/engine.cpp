@@ -88,6 +88,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/platform/cpu_relax.hpp"
+#include <array>
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
@@ -24649,6 +24650,161 @@ void Engine::fold_stage_use_and_rank(int written) {
 }
 
 // The n rows of the residual a call from `pos` leaves in r_, to the next card, which reads them for its layers.
+bool Engine::prefill_pipe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_PREFILL_PIPE");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+// hand_on() without telling the next card where its rows are: a pipeline's next card is given them by StagePipe.
+void Engine::hand_off(int n, float* h) {
+    ck(cudaMemcpyAsync(h, r_, (size_t) n * streams() * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "the next card");
+    sync_st("the next card");
+}
+
+// A layer split's read as a pipeline (STRATA_POLY_PREFILL_PIPE=1).  read() runs the first card's calls on its own
+// thread; every later card has a thread that runs the calls in order, call c after the card before has handed it on.
+// Each card's rows for call c go to ring[k][c % R], which the card after must be done with (call c - R) before the card
+// writes it again.  The first card runs call c+1 while the second runs call c, the second ... so all the cards work at
+// once where the old path ran the cards after the first one behind the other.
+struct Engine::StagePipe {
+    static constexpr int R = 3;
+    struct Item {
+        int at = 0, m = 0;
+        int64_t pos = 0;
+    };
+    std::vector<Engine*> st;
+    int S = 0, n_calls = 0, cap = 0;
+    const int32_t* tokens = nullptr;
+    std::vector<Item> items;
+    std::vector<std::array<float*, R>> ring;
+    struct Saved {
+        float* ptr;
+        int rows;
+        const float* pass;
+        int64_t pass_at;
+    };
+    std::vector<Saved> saved;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int> done;   // calls card k has handed on (the last card: finished)
+    bool fail = false, joined = false;
+    std::exception_ptr err;
+    std::vector<std::thread> th;
+
+    StagePipe(Engine* head, const std::vector<Call>& calls, const int32_t* toks) : tokens(toks) {
+        for (Engine* e = head; e; e = e->next_.get()) st.push_back(e);
+        S = (int) st.size();
+        n_calls = (int) calls.size();
+        items.resize((size_t) n_calls);
+        for (const Call& c : calls) cap = std::max(cap, c.m);
+        done.assign((size_t) S, 0);
+        ring.resize((size_t) S);
+        for (auto& r : ring) r.fill(nullptr);
+        for (Engine* e : st) saved.push_back({e->h_pass_, e->h_pass_rows_, e->pass_, e->pass_at_});
+        for (int k = 0; k + 1 < S; ++k) {
+            Engine* e = st[(size_t) k];
+            OnCard here(e->device_, e->split_);
+            const size_t bytes = (size_t) cap * (size_t) (e->streams() + e->carry_rows()) * (size_t) e->n_embd_ *
+                                 sizeof(float);
+            for (float*& p : ring[(size_t) k]) p = (float*) e->hmalloc(bytes, "pinned memory");
+        }
+        for (int k = 1; k < S; ++k) th.emplace_back([this, k] { work(k); });
+    }
+    ~StagePipe() {
+        stop();
+        for (int k = 0; k < S; ++k) {
+            Engine* e = st[(size_t) k];
+            OnCard here(e->device_, e->split_);
+            e->no_chain_ = false;
+            e->h_pass_ = saved[(size_t) k].ptr;
+            e->h_pass_rows_ = saved[(size_t) k].rows;
+            if (k > 0) {
+                e->pass_ = st[(size_t) k - 1]->h_pass_ ? st[(size_t) k - 1]->h_pass_ : saved[(size_t) k].pass;
+                e->pass_at_ = saved[(size_t) k].pass_at;
+            }
+            for (float* p : ring[(size_t) k])
+                if (p) e->hfree(p);
+        }
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (joined) return;
+            joined = true;
+            fail = true;
+        }
+        cv.notify_all();
+        for (std::thread& t : th) t.join();
+    }
+    void work(int k) {
+        Engine* e = st[(size_t) k];
+        try {
+            for (int c = 0; c < n_calls; ++c) {
+                Item it;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] {
+                        return fail || (done[(size_t) k - 1] > c && (k == S - 1 || done[(size_t) k + 1] > c - R));
+                    });
+                    if (fail) return;
+                    it = items[(size_t) c];
+                }
+                e->pass_ = ring[(size_t) k - 1][(size_t) (c % R)];
+                e->pass_at_ = it.pos;
+                e->no_chain_ = true;
+                if (k + 1 < S) {
+                    e->h_pass_ = ring[(size_t) k][(size_t) (c % R)];
+                    e->h_pass_rows_ = cap;
+                }
+                e->eval(tokens + it.at, it.m, false);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ++done[(size_t) k];
+                }
+                cv.notify_all();
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!err) err = std::current_exception();
+                fail = true;
+            }
+            cv.notify_all();
+        }
+    }
+    void rethrow() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err) std::rethrow_exception(err);
+    }
+    // the first card, before it hands call c on: the buffer is free once the second card is done with call c - R
+    float* reserve(int c) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return fail || S < 2 || done[1] > c - R; });
+        if (err) std::rethrow_exception(err);
+        if (fail) throw std::runtime_error("read: the pipeline stopped");
+        return ring[0][(size_t) (c % R)];
+    }
+    void post(int c, int at, int m, int64_t pos) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            items[(size_t) c] = {at, m, pos};
+            done[0] = c + 1;
+        }
+        cv.notify_all();
+    }
+    // every card is through call c
+    void drain(int c) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return fail || done[(size_t) S - 1] > c; });
+        if (err) std::rethrow_exception(err);
+        if (fail) throw std::runtime_error("read: the pipeline stopped");
+    }
+};
+
 void Engine::hand_on(int64_t pos, int n, float* h) {
     ck(cudaMemcpyAsync(h, r_, (size_t) n * streams() * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
        "the next card");
@@ -25174,9 +25330,12 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         throw;
     }
     if (next_) {
-        hand_on(pos_, n, pass_rows_for(n, /*mtp_window=*/false));
+        if (no_chain_)
+            hand_off(n, pass_rows_for(n, /*mtp_window=*/false));
+        else
+            hand_on(pos_, n, pass_rows_for(n, /*mtp_window=*/false));
         if (split_elastic_) fold_stage_use_and_rank(want_logits && n == 1 ? 1 : 0);
-        next_->eval(tokens, n, want_logits);
+        if (!no_chain_) next_->eval(tokens, n, want_logits);
         pos_ += n;
         draft_pos_ = pos_;
         stats_.tokens += n;
@@ -25596,9 +25755,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
             }
         } settle{aside_.get()};
+        std::unique_ptr<StagePipe> pipe;   // STRATA_POLY_PREFILL_PIPE=1: the cards after this one work at once
+        if (prefill_pipe_on() && next_ && !pass_ && n_calls >= 2 && carry_rows() == 0 && !draft_)
+            pipe = std::make_unique<StagePipe>(this, calls_, tokens);
         for (int c = 0; c < n_calls; ++c) {
             const Call& call = calls_[(size_t) c];
-            if (next_) {
+            if (next_ && pipe) {
+                run(tokens + call.at, call.m);
+                hand_off(call.m, pipe->reserve(c));
+                if (split_elastic_) fold_stage_use_and_rank(0);
+                pipe->post(c, call.at, call.m, pos_);
+                pos_ += call.m;
+                draft_pos_ = pos_;
+                stats_.tokens += call.m;
+            } else if (next_) {
                 run(tokens + call.at, call.m);
                 behind.wait();
                 hand_on(pos_, call.m, pass_rows_for(call.m, /*mtp_window=*/false));
@@ -25641,14 +25811,21 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 aside_->start(state_copy);
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
+                if (pipe) pipe->drain(c);
                 behind.wait();
                 save_raw_state(marks[call.mark].state);
             }
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
+                if (pipe) pipe->stop();
                 behind.wait();
                 settle.now();
                 return false;
             }
+        }
+        if (pipe) {
+            pipe->drain(n_calls - 1);
+            pipe->stop();
+            pipe->rethrow();
         }
         behind.wait();
         settle.now();

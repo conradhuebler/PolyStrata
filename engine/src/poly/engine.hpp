@@ -2167,6 +2167,13 @@ protected:
     int64_t pass_at_ = 0;
     int pass_n_ = 0;                      ///< the rows the card before handed on at pass_ (carry_in())
     float* h_pass_ = nullptr;             ///< pinned; h_pass_rows_ tokens' rows
+    /// STRATA_POLY_PREFILL_PIPE=1 (a layer split, opt-in): read()'s calls go through the cards as a pipeline, each card on a
+    /// thread of its own (StagePipe): card k runs call i while card k+1 runs call i-1.  no_chain_: this card's eval() hands
+    /// its rows to a buffer and does not call the next card's.
+    bool no_chain_ = false;
+    static bool prefill_pipe_on();
+    void hand_off(int n, float* h);
+    struct StagePipe;
     int h_pass_rows_ = 0;
     mutable Stats all_stats_;             ///< stats() of every card's engine together
     double node_share_ = 0;
