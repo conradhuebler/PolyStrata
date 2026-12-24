@@ -746,6 +746,15 @@ void Nemochonk::save_layer(int il, int64_t, uint8_t* dst) {
 
 // ---------------------------------------------------------------- forward
 
+// STRATA_NEMO_ROUTER_COPY=1: the router's outputs reach the host by a copy after the kernel, as before.
+bool Nemochonk::router_host_write() const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NEMO_ROUTER_COPY");
+        return !(v && v[0] != '0');
+    }();
+    return on;
+}
+
 void Nemochonk::layer_head(Layer& L, int il, int n) {
     if (n <= 0) return;
     const bool prof = nprof().mode != 0;
@@ -773,18 +782,24 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         // The router logits and latent input depend only on the pre-mixer shortcut, so queue them before the mixer
         // and let the CPU route and run the uncached experts while the card runs the mixer and shared expert.
         Layer& Lm = layers_[(size_t) il];
-        bool routed_latent = false;
+        bool routed_latent = false, host_written = false;
         if (Lm.gate_inp.type == 0 && Lm.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
-            B.latent_down.scale == 1.0f)
-            routed_latent = nemochonk::decode_router_latent(
-                Lm.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_, n_expert_, latent_, st_);
+            B.latent_down.scale == 1.0f) {
+            // the kernel stores the outputs in the pinned copy too: no copy engine between it and the next launch
+            host_written = router_host_write();
+            routed_latent = nemochonk::decode_router_latent(Lm.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
+                                                            dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
+                                                            host_written ? h_dec_log_ : nullptr);
+        }
         if (!routed_latent) {
+            host_written = false;
             lin(Lm.gate_inp, shortcut_, dec_rl_lat_, 1);
             lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
         }
-        ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)),
-           "router and latent");
+        if (!host_written)
+            ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "router and latent");
         ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
         kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
     }

@@ -88,6 +88,7 @@ private:
         std::vector<float> probs_b;    ///< ffn_gate_inp bias in score/logit space
     };
 
+    bool router_host_write() const;
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
     void attn_store_only(Block& B, int n, int64_t pos);

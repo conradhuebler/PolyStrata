@@ -72,8 +72,9 @@ bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, i
 
 /// Decode MoE router + latent shortcut in one launch: F32 gate_inp (n_expert rows) and Q8_0 latent_down (latent rows)
 /// against the same pre-mixer shortcut (float and its Q8_1 image), the outputs contiguous as out[0..n_expert+latent).
+/// host_out (pinned, same layout): each output is also stored there by the kernel, so no copy follows the launch.
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
-                          float* out, int n_embd, int n_expert, int latent, void* stream);
+                          float* out, int n_embd, int n_expert, int latent, void* stream, float* host_out = nullptr);
 
 /// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.
 void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,
