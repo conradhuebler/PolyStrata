@@ -5,6 +5,7 @@
 // order of the float sums is not CUDA's: a row is not the CUDA build's to the last bit.
 #include "dev.hpp"
 #include "mmvq_xe2.hpp"
+#include "poly/mmq.hpp"
 
 #define GGML_COMMON_DECL_SYCL
 #define GGML_COMMON_IMPL_SYCL
@@ -1164,7 +1165,11 @@ bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_i
 // CUDA's and HIP's int8 tensor-core GEMM of the IQ formats (i8_mma.cuh), which a model's engine switches per type at
 // load (inkling2.cpp).  This port has no such kernel: its prompt products are Mmq's (below) whatever these say.
 void gemm_iq_i8_turing(bool) {}
-void gemm_iq_i8_allow(int, bool) {}
+void gemm_iq_i8_allow(int ty, bool on) {
+    // xe2's prompt rows are for MXFP4 matrices alone (mmvq_xe2.hpp).  Layers without experts come here too, with a
+    // type that has no grouped product.
+    if (on && ty != 39 && poly::Mmq::fits(ty, 256, 4096)) xe2::prompt_on() = false;
+}
 
 // The same kernels either way on SYCL: the wide CUDA layout is a CUDA scheduling choice.
 bool native_mmvq_slots_wide() { return false; }

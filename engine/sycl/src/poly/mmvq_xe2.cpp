@@ -12,6 +12,7 @@
 #include "xe.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 
 #include <cstdlib>
 #include <utility>
@@ -202,6 +203,107 @@ template <int NB, int PB, int ROWS> struct MxKernel {
     }
 };
 
+// ---- MXFP4, a prompt batch's rows: 16 matrix rows a thread against 8 input rows an instruction (dpas)
+XE_AI inline simd<uint32_t, 64> fp4_bytes64(simd<uint32_t, 64> q) {   // fp4_bytes() of four registers
+    simd<uint32_t, 64> m = q & 0x07070707u, b2 = (m >> 2) & 0x01010101u;
+    simd<uint32_t, 64> v = m + (m & (b2 * 3u)) + ((m & (m >> 1) & b2) << 1), sg = ((q >> 3) & 0x01010101u) * 0xFFu;
+    simd<uint32_t, 64> neg = (simd<uint32_t, 64>(0x80808080u) - v) ^ 0x80808080u;
+    return (v & ~sg) | (neg & sg);
+}
+constexpr int kPromptChunks = 3;   // of 8 input rows, that a thread takes with one pass over its matrix rows
+struct GroupedArgs {
+    const uint8_t* w;
+    const int64_t* at;
+    const int32_t* bounds;
+    const int8_t* codes;   // rows x K
+    const float* scales;   // rows x K / 32
+    float* y;
+    int64_t ldy;
+    int rows, groups, passes;
+};
+template <int NB> struct GroupedKernel {
+    static constexpr int ROW = NB * 17, K = NB * 32;
+    GroupedArgs a;
+    // eight blocks of 16 rows: 34 dwords a row, column c of all rows in register c
+    static XE_AI void columns(uintptr_t p, simd<uint32_t, 34 * 16>& c) {
+        // A surface begins at a line and is no wider than its pitch: each eight blocks have their own, so that the
+        // columns of a matrix that begins inside a line still lie within it.  A pitch of 408 bytes read wrong rows on
+        // an Arc Pro B70, a multiple of 16 reads right: rows of 408 are taken from two surfaces, the even and the odd.
+        constexpr int F = ROW % 16 ? 2 : 1, H = 16 / F;
+        unroll<F>([&](auto f) XE_AI {
+            const uintptr_t pf = p + f * ROW;
+            const uint32_t* base = reinterpret_cast<const uint32_t*>(pf & ~uintptr_t(63));
+            const int x = int(pf & 63) / 4;
+            unroll<4>([&](auto i) XE_AI {
+                simd<uint32_t, 8 * H> v = es::load_2d<uint32_t, 8, H, 1, true, false>(base, F * ROW - 1, H - 1, F * ROW - 1, x + 8 * i, 0);
+                if constexpr (F == 1) c.template select<128, 1>(128 * i) = v;
+                else c.template select<64, 2>(128 * i + f) = v;
+            });
+            simd<uint32_t, 2 * H> v = es::load_2d<uint32_t, 2, H, 1, true, false>(base, F * ROW - 1, H - 1, F * ROW - 1, x + 32, 0);
+            if constexpr (F == 1) c.template select<32, 1>(512) = v;
+            else c.template select<16, 2>(512 + f) = v;
+        });
+    }
+    template <int TC> XE_AI void take(int m, int r0, int lo, int hi) const {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(a.w + a.at[m]) + size_t(r0) * ROW;
+        simd<float, 128> acc[TC];
+        unroll<TC>([&](auto c) XE_AI { acc[c] = 0.0f; });
+        for (int u = 0; u < NB / 8; ++u) {
+            simd<uint32_t, 34 * 16> col;
+            columns(p + size_t(u) * 136, col);
+            simd<float, 64> sx[TC];
+            unroll<TC>([&](auto c) XE_AI {
+                sx[c] = es::load_2d<float, 8, 8, 1, true, false>(a.scales, NB * 4 - 1, a.rows - 1, NB * 4 - 1, 8 * u, lo + 8 * c);
+            });
+            unroll<4>([&](auto h) XE_AI {   // two blocks of the inputs a load
+                simd<int8_t, 512> x[TC];
+                unroll<TC>([&](auto c) XE_AI {
+                    x[c] = es::load_2d<int8_t, 32, 8, 2, false, false>(a.codes, K - 1, a.rows - 1, K - 1, 256 * u + 64 * h, lo + 8 * c);
+                });
+                unroll<2>([&](auto g) XE_AI {
+                    constexpr int b = 2 * decltype(h)::value + decltype(g)::value, first = (17 * b + 1) / 4, sh = (17 * b + 1) % 4 * 8;
+                    simd<uint32_t, 64> q;
+                    if constexpr (sh == 0) q = col.template select<64, 1>(16 * first);
+                    else q = (col.template select<64, 1>(16 * first) >> sh) | (col.template select<64, 1>(16 * (first + 1)) << (32 - sh));
+                    simd<uint32_t, 16> e = (col.template select<16, 1>(16 * (17 * b / 4)) >> (17 * b % 4 * 8)) & 0xFFu;
+                    simd<uint32_t, 16> bits = (e - 1u) << 23;
+                    simd<uint32_t, 16> tiny = simd<uint32_t, 16>(0x00200000u) << e;
+                    bits.merge(tiny, e < 2u);
+                    simd<float, 16> wd1 = bits.template bit_cast_view<float>();
+                    simd<float, 128> wd = wd1.template replicate<8>();
+                    simd<uint32_t, 128> v;
+                    v.template select<64, 1>(0) = fp4_bytes64(q & 0x0F0F0F0Fu);
+                    v.template select<64, 1>(64) = fp4_bytes64((q >> 4) & 0x0F0F0F0Fu);
+                    simd<int8_t, 512> vb = v.template bit_cast_view<int8_t>();
+                    unroll<TC>([&](auto c) XE_AI {
+                        simd<int8_t, 256> xb = x[c].template select<256, 1>(256 * g);
+                        simd<int, 128> s = es::xmx::dpas<8, 8, int, int, int8_t, int8_t>(simd<int, 128>(0), vb, xb);
+                        simd<float, 128> f = s;
+                        simd<float, 128> d = sx[c].template replicate_vs_w_hs<8, 1, 16, 0>(8 * b);
+                        acc[c] = sycl::ext::intel::experimental::esimd::fma(wd, simd<float, 128>(d * f), acc[c]);
+                    });
+                });
+            });
+        }
+        unroll<TC>([&](auto c) XE_AI {
+            unroll<8>([&](auto t) XE_AI {
+                const int r = lo + 8 * c + t;
+                if (r < hi) es::block_store<float, 16>(a.y + size_t(r) * a.ldy + r0, simd<float, 16>(acc[c].template select<16, 1>(16 * t)), es::properties{es::alignment<4>});
+            });
+        });
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_FUNCTION {
+        const int m = int(it.get_group(0)), t = int(it.get_global_id(1));
+        if (t >= a.groups * a.passes) return;
+        const int lo = a.bounds[m] + t / a.groups * 8 * kPromptChunks, hi = a.bounds[m + 1], left = hi - lo;
+        if (left <= 0) return;
+        const int r0 = t % a.groups * 16;
+        if (left > 16) take<3>(m, r0, lo, hi);
+        else if (left > 8) take<2>(m, r0, lo, hi);
+        else take<1>(m, r0, lo, hi);
+    }
+};
+
 bool card_ok(sycl::queue& q) {
     return on() && poly::xe::detect_intel_gen(q.get_device()) == poly::xe_caps::IntelGpuGen::Battlemage;
 }
@@ -249,6 +351,31 @@ bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, flo
     if (n_in == 768) q.parallel_for(r, [k = MxKernel<24, 24, 8>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
     else q.parallel_for(r, [k = MxKernel<128, 32, 4>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
     return true;
+}
+
+bool& prompt_on() {
+    static bool v = [] {
+        const char* e = std::getenv("STRATA_SYCL_XE2_PROMPT");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+bool prompt_rows(sycl::queue& q, int K, const void* xq) {
+    return prompt_on() && (K == 768 || K == 4096) && aligned(xq, 64) && card_ok(q);
+}
+
+void mxfp4_grouped(sycl::queue& q, const void* W, const int64_t* at, int n_out, int K, int n_mats, const void* xq,
+                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy) {
+    if (n_mats < 1 || max_rows < 1) return;
+    const uint8_t* x = static_cast<const uint8_t*>(xq);
+    const int per = 8 * kPromptChunks;
+    const GroupedArgs a{static_cast<const uint8_t*>(W), at, bounds, reinterpret_cast<const int8_t*>(x),
+                        reinterpret_cast<const float*>(x + prompt_scales_at(total_rows, K)), Y, ldy, int(total_rows),
+                        n_out / 16, (max_rows + per - 1) / per};
+    const sycl::nd_range<2> r({size_t(n_mats), size_t(a.groups * a.passes + WG - 1) / WG * WG}, {1, WG});
+    if (K == 768) q.parallel_for(r, [k = GroupedKernel<24>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+    else q.parallel_for(r, [k = GroupedKernel<128>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
 }
 
 }  // namespace strata::kernels::xe2

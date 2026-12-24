@@ -360,7 +360,9 @@ void experts() {
         Dv<float> dx(x), y(size_t(rows) * out);
         Dv<int32_t> db(bounds);
         Dv<int64_t> da(at);
-        for (const bool act : {false, true}) {
+        const bool had = strata::kernels::xe2::prompt_on();
+        for (const bool xmx8 : {false, true}) for (const bool act : {false, true}) {   // the halves' kernel, the 8-bit rows' one
+            strata::kernels::xe2::prompt_on() = had && xmx8;
             if (act) nc::sqrelu_i8_quantize_q8(dx.p, rows, in, xq.p, 16.0f, nullptr);
             else nc::i8_quantize_q8(dx.p, nullptr, in, rows, in, xq.p, nullptr);
             same("gemm_iq_i8_grouped runs", strata::kernels::gemm_iq_i8_grouped(39, dw.p, 0, out, in, xq.p, rows, db.p, n_mats, 33, nullptr, y.p, out, nullptr, nullptr, da.p));
@@ -373,8 +375,9 @@ void experts() {
                         for (int j = 0; j < in; ++j) s += double(wr[j]) * (act ? sqrelu(x[size_t(r) * in + j], 16.0f) : x[size_t(r) * in + j]);
                         want[size_t(r) * out + i] = float(s);
                     }
-            near(act ? "experts, squared ReLU" : "experts", y.host(), want, 1e-3);
+            near(xmx8 ? act ? "experts 8 bits, squared ReLU" : "experts 8 bits" : act ? "experts, squared ReLU" : "experts", y.host(), want, xmx8 ? 1e-2 : 1e-3);
         }
+        strata::kernels::xe2::prompt_on() = had;
     }
     const auto delta = rnd(size_t(5) * L), rw = rnd(5), base = rnd(size_t(3) * L);
     Dv<float> dd(delta), dw(rw), o(base);

@@ -16,4 +16,15 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
 
+/// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs rounded to 8 bits.  Whether they take rows
+/// of K values in the room xq: the rows' writers (nemochonk_kernels.cpp) and mxfp4_grouped() ask the same.
+/// STRATA_SYCL_XE2_PROMPT=0: never.
+bool& prompt_on();
+bool prompt_rows(sycl::queue& q, int K, const void* xq);
+/// Where the rows' scales begin in xq (a float for 32 values); before them the codes, K bytes a row.
+inline size_t prompt_scales_at(int64_t rows, int K) { return (size_t(rows) * size_t(K) + 63) / 64 * 64; }
+/// Matrix m = W + at[m] (n_out x K) times rows bounds[m] .. bounds[m + 1] of xq, into Y + row * ldy.
+void mxfp4_grouped(sycl::queue& q, const void* W, const int64_t* at, int n_out, int K, int n_mats, const void* xq,
+                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy);
+
 }  // namespace strata::kernels::xe2
