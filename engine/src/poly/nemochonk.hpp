@@ -49,6 +49,7 @@ protected:
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+    int peer_handoff() const override;
     /// --batch: layer_head() takes the rows of several sequences in one call (rows_of_, seq_state(), seq_buf()).
     /// BasinKV keeps its per-sequence pools and runs the rows one at a time.
     bool batch_heads() const override { return opt_.batch > 0 && !basinkv_on(); }

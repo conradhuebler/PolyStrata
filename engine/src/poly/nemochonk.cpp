@@ -842,6 +842,17 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     }
 }
 
+// STRATA_NEMO_HANDOFF: how a layer split hands one token's rows from card to card (Engine::peer_handoff()).
+// 0: through pinned host memory, as every family does; 1 (default): a peer copy on the card's stream, waited for by
+// the next card's stream through an event; 2: the same, written by a copy kernel.
+int Nemochonk::peer_handoff() const {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_NEMO_HANDOFF");
+        return v && v[0] ? std::atoi(v) : 1;
+    }();
+    return mode;
+}
+
 // STRATA_NEMO_GRAPHS=0: the launches of layer_head_dec()'s front part are made one by one, not replayed.
 bool Nemochonk::dec_graphs() const {
     static const bool on = [] {

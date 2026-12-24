@@ -1669,6 +1669,8 @@ Engine::~Engine() {
                     ev_slot_ready_[0], ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_,
                     ev_hr_alt_, ev_saved_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
+    if (pass_ev_) cudaEventDestroy((cudaEvent_t) pass_ev_);
+    pass_ev_ = nullptr;
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
         e = nullptr;
@@ -21836,6 +21838,10 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
+    // the card before wrote its rows into r_ (hand_peer()): this card's stream waits for that copy (below, after the
+    // launches that do not read r_), where it would have copied pass_
+    void* const peer_ev = std::exchange(pass_wait_, nullptr);
+    const bool peer_rows = peer_ev && pass_ && n == 1;
 #if defined(STRATA_GPU_METAL)
     bool used_gpu_embed = false;
     if (!pass_ && d_tok_embd_ && d_tok_ids_) {
@@ -21864,12 +21870,14 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     if (!used_gpu_embed) {
 #endif
+    if (!peer_rows) {
     if (pass_)   // a later card: the card before it left the rows
         std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
     else
         embed_rows(tokens, pos_, n, h_r_);
     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    }
 #if defined(STRATA_GPU_METAL)
     }
 #endif
@@ -21915,6 +21923,7 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
+    if (peer_rows) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) peer_ev, 0), "the card before");
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
@@ -24836,7 +24845,42 @@ struct Engine::StagePipe {
     }
 };
 
+bool Engine::hand_peer(int64_t pos, int n, float* h) {
+#if defined(STRATA_GPU_METAL)
+    (void) pos, (void) n, (void) h;
+    return false;
+#else
+    const int mode = peer_handoff();
+    if (mode <= 0 || n != 1 || !next_ || carry_rows() != 0 || peer_state_ < 0 || !next_->r_ || !r_ ||
+        next_->streams() != streams() || next_->n_embd_ != n_embd_)
+        return false;
+    if (peer_state_ == 0) {
+        const cudaError_t e = cudaDeviceEnablePeerAccess(next_->device_, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            peer_state_ = -1;
+            return false;
+        }
+        if (e != cudaSuccess) cudaGetLastError();
+        ck(cudaEventCreateWithFlags((cudaEvent_t*) &pass_ev_, cudaEventDisableTiming), "the next card");
+        peer_state_ = 1;
+    }
+    const size_t words = (size_t) n * streams() * n_embd_;
+    if (mode == 2)
+        copy2(r_, next_->r_, (int) words, nullptr, nullptr, 0, st_);
+    else
+        ck(cudaMemcpyPeerAsync(next_->r_, next_->device_, r_, device_, words * sizeof(float), cs(st_)), "the next card");
+    ck(cudaEventRecord((cudaEvent_t) pass_ev_, cs(st_)), "the next card");
+    next_->pass_ = h;   // not filled: the rows are in the next card's r_ already
+    next_->pass_at_ = pos;
+    next_->pass_n_ = n;
+    next_->pass_wait_ = pass_ev_;
+    return true;
+#endif
+}
+
 void Engine::hand_on(int64_t pos, int n, float* h) {
+    if (next_) next_->pass_wait_ = nullptr;
     ck(cudaMemcpyAsync(h, r_, (size_t) n * streams() * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
        "the next card");
     carry_out(h, n);
@@ -25363,7 +25407,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (next_) {
         if (no_chain_)
             hand_off(n, pass_rows_for(n, /*mtp_window=*/false));
-        else
+        else if (!hand_peer(pos_, n, pass_rows_for(n, /*mtp_window=*/false)))
             hand_on(pos_, n, pass_rows_for(n, /*mtp_window=*/false));
         if (split_elastic_) fold_stage_use_and_rank(want_logits && n == 1 ? 1 : 0);
         if (!no_chain_) next_->eval(tokens, n, want_logits);

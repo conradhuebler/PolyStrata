@@ -1266,6 +1266,11 @@ protected:
     /// True when the architecture runs routed experts inside layer_head()/layer_tail() itself and does not use the
     /// base MoE dispatcher (NemoChonk's latent/shortcut/ungated experts).
     virtual bool custom_moe_in_head() const { return false; }
+    /// A layer split's hand-off of one token's rows to the next card, instead of the way through pinned host memory
+    /// (hand_on(): copy, stream sync, host memcpy, copy2): 0 = that way; 1 = a peer copy (copy engine) on this card's
+    /// stream into the next card's r_, which the next card's stream waits for by event; 2 = the same by a copy kernel
+    /// writing to the peer's memory.  Only for n == 1 (hand_peer()).
+    virtual int peer_handoff() const { return 0; }
     /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
     virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
     /// Optional host hook called before layer_head (including when layer_head is graph-replayed).
@@ -1538,6 +1543,8 @@ protected:
     void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
+    /// peer_handoff(): the n == 1 rows of r_ to the next card's r_ (no pinned copy, no host wait); false: hand_on() does it.
+    bool hand_peer(int64_t pos, int n, float* h);
     float* pass_rows(int n);
     /// The carried rows (carry_rows()) of a call's n tokens to h, behind their rows of r_ there, for the next card;
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
@@ -2173,6 +2180,9 @@ protected:
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;
     int pass_n_ = 0;                      ///< the rows the card before handed on at pass_ (carry_in())
+    void* pass_ev_ = nullptr;             ///< hand_peer(): marks this card's copy of its rows into the next card's r_
+    void* pass_wait_ = nullptr;           ///< set by the card before: run() makes its stream wait for this event, not copy pass_
+    int peer_state_ = 0;                  ///< hand_peer(): 0 not tried, 1 peer access to the next card, -1 none
     float* h_pass_ = nullptr;             ///< pinned; h_pass_rows_ tokens' rows
     /// STRATA_POLY_PREFILL_PIPE=1 (a layer split, opt-in): read()'s calls go through the cards as a pipeline, each card on a
     /// thread of its own (StagePipe): card k runs call i while card k+1 runs call i-1.  no_chain_: this card's eval() hands
