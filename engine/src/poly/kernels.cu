@@ -6,6 +6,7 @@
 #include "bell_limits.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "gdn_head_map.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -373,9 +374,10 @@ gemv_vec1_kernel(const W* __restrict__ w, const float* __restrict__ x, float* __
     if (lane == 0) y[tok] = acc;
 }
 
-// Vectorized Wave32-per-row BF16/F32 decode GEMV (single or paired, 1..8 tokens sharing weight reads):
-// ZERO LDS, ZERO __syncthreads(), 4x uint4/float4 load-ahead + wave/CTA column rotation (breaks 4 KiB
-// power-of-2 DRAM bank / MALL set conflicts on n_in=2048 BF16!) + DPP reduction!
+// Vectorized Wave32-per-row BF16/F32 decode GEMV (single or paired, 1..64 tokens sharing weight reads):
+// ZERO LDS, ZERO __syncthreads(), load-ahead + wave/CTA column rotation (breaks 4 KiB
+// power-of-2 DRAM bank / MALL set conflicts on n_in=2048 BF16!) + DPP reduction.
+// For rows > MAX_R, blockIdx.y tiles rows in blocks of MAX_R (e.g. MAX_R=32 handles rows=1..64 in 1-2 passes).
 template<typename W, int MAX_R, int WAVES = 4>
 __global__ void __launch_bounds__(WAVES * 32)
 gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const float* __restrict__ x,
@@ -385,11 +387,15 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
     const int lane = threadIdx.x & 31;
     const int g_row = int(blockIdx.x) * WAVES + wave;
     if (g_row >= n_out1 + n_out2) return;
+    const int r0 = int(blockIdx.y) * MAX_R;
+    const int nr = min(MAX_R, rows - r0);
+    if (nr <= 0) return;
     const bool second = g_row >= n_out1;
     const int o = second ? (g_row - n_out1) : g_row;
     const int n_out = second ? n_out2 : n_out1;
     const W* wr = (second ? w2 : w1) + size_t(o) * size_t(n_in);
-    float* yr = second ? y2 : y1;
+    const float* xr = x + size_t(r0) * size_t(n_in);
+    float* yr = (second ? y2 : y1) + size_t(r0) * size_t(n_out);
 
     float acc[MAX_R];
 #pragma unroll
@@ -405,52 +411,54 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
 #endif
     if constexpr (sizeof(W) == 2) {
         const uint4* w8 = reinterpret_cast<const uint4*>(wr);
-        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
         const int stride4 = n_in >> 2;
         int i = lane;
-        for (; i + 96 < n8; i += 128) {
-            const int i0 = pow2 ? ((i + 0 + rot) & mask) : (i + 0);
-            const int i1 = pow2 ? ((i + 32 + rot) & mask) : (i + 32);
-            const int i2 = pow2 ? ((i + 64 + rot) & mask) : (i + 64);
-            const int i3 = pow2 ? ((i + 96 + rot) & mask) : (i + 96);
-            const uint4 w0 = __ldg(w8 + i0);
-            const uint4 w1v = __ldg(w8 + i1);
-            const uint4 w2v = __ldg(w8 + i2);
-            const uint4 w3v = __ldg(w8 + i3);
-            const float a0 = __uint_as_float(w0.x << 16), a1 = __uint_as_float(w0.x & 0xFFFF0000u);
-            const float a2 = __uint_as_float(w0.y << 16), a3 = __uint_as_float(w0.y & 0xFFFF0000u);
-            const float a4 = __uint_as_float(w0.z << 16), a5 = __uint_as_float(w0.z & 0xFFFF0000u);
-            const float a6 = __uint_as_float(w0.w << 16), a7 = __uint_as_float(w0.w & 0xFFFF0000u);
-            const float b0 = __uint_as_float(w1v.x << 16), b1 = __uint_as_float(w1v.x & 0xFFFF0000u);
-            const float b2 = __uint_as_float(w1v.y << 16), b3 = __uint_as_float(w1v.y & 0xFFFF0000u);
-            const float b4 = __uint_as_float(w1v.z << 16), b5 = __uint_as_float(w1v.z & 0xFFFF0000u);
-            const float b6 = __uint_as_float(w1v.w << 16), b7 = __uint_as_float(w1v.w & 0xFFFF0000u);
-            const float c0 = __uint_as_float(w2v.x << 16), c1 = __uint_as_float(w2v.x & 0xFFFF0000u);
-            const float c2 = __uint_as_float(w2v.y << 16), c3 = __uint_as_float(w2v.y & 0xFFFF0000u);
-            const float c4 = __uint_as_float(w2v.z << 16), c5 = __uint_as_float(w2v.z & 0xFFFF0000u);
-            const float c6 = __uint_as_float(w2v.w << 16), c7 = __uint_as_float(w2v.w & 0xFFFF0000u);
-            const float d0 = __uint_as_float(w3v.x << 16), d1 = __uint_as_float(w3v.x & 0xFFFF0000u);
-            const float d2 = __uint_as_float(w3v.y << 16), d3 = __uint_as_float(w3v.y & 0xFFFF0000u);
-            const float d4 = __uint_as_float(w3v.z << 16), d5 = __uint_as_float(w3v.z & 0xFFFF0000u);
-            const float d6 = __uint_as_float(w3v.w << 16), d7 = __uint_as_float(w3v.w & 0xFFFF0000u);
+        if constexpr (MAX_R <= 8) {
+            for (; i + 96 < n8; i += 128) {
+                const int i0 = pow2 ? ((i + 0 + rot) & mask) : (i + 0);
+                const int i1 = pow2 ? ((i + 32 + rot) & mask) : (i + 32);
+                const int i2 = pow2 ? ((i + 64 + rot) & mask) : (i + 64);
+                const int i3 = pow2 ? ((i + 96 + rot) & mask) : (i + 96);
+                const uint4 w0 = __ldg(w8 + i0);
+                const uint4 w1v = __ldg(w8 + i1);
+                const uint4 w2v = __ldg(w8 + i2);
+                const uint4 w3v = __ldg(w8 + i3);
+                const float a0 = __uint_as_float(w0.x << 16), a1 = __uint_as_float(w0.x & 0xFFFF0000u);
+                const float a2 = __uint_as_float(w0.y << 16), a3 = __uint_as_float(w0.y & 0xFFFF0000u);
+                const float a4 = __uint_as_float(w0.z << 16), a5 = __uint_as_float(w0.z & 0xFFFF0000u);
+                const float a6 = __uint_as_float(w0.w << 16), a7 = __uint_as_float(w0.w & 0xFFFF0000u);
+                const float b0 = __uint_as_float(w1v.x << 16), b1 = __uint_as_float(w1v.x & 0xFFFF0000u);
+                const float b2 = __uint_as_float(w1v.y << 16), b3 = __uint_as_float(w1v.y & 0xFFFF0000u);
+                const float b4 = __uint_as_float(w1v.z << 16), b5 = __uint_as_float(w1v.z & 0xFFFF0000u);
+                const float b6 = __uint_as_float(w1v.w << 16), b7 = __uint_as_float(w1v.w & 0xFFFF0000u);
+                const float c0 = __uint_as_float(w2v.x << 16), c1 = __uint_as_float(w2v.x & 0xFFFF0000u);
+                const float c2 = __uint_as_float(w2v.y << 16), c3 = __uint_as_float(w2v.y & 0xFFFF0000u);
+                const float c4 = __uint_as_float(w2v.z << 16), c5 = __uint_as_float(w2v.z & 0xFFFF0000u);
+                const float c6 = __uint_as_float(w2v.w << 16), c7 = __uint_as_float(w2v.w & 0xFFFF0000u);
+                const float d0 = __uint_as_float(w3v.x << 16), d1 = __uint_as_float(w3v.x & 0xFFFF0000u);
+                const float d2 = __uint_as_float(w3v.y << 16), d3 = __uint_as_float(w3v.y & 0xFFFF0000u);
+                const float d4 = __uint_as_float(w3v.z << 16), d5 = __uint_as_float(w3v.z & 0xFFFF0000u);
+                const float d6 = __uint_as_float(w3v.w << 16), d7 = __uint_as_float(w3v.w & 0xFFFF0000u);
 #pragma unroll
-            for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
-                    const float4* xt = x4 + size_t(t) * size_t(stride4);
-                    const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
-                    const float4 xb0 = xt[2 * i1 + 0], xb1 = xt[2 * i1 + 1];
-                    const float4 xc0 = xt[2 * i2 + 0], xc1 = xt[2 * i2 + 1];
-                    const float4 xd0 = xt[2 * i3 + 0], xd1 = xt[2 * i3 + 1];
-                    float s0 = acc[t], s1 = 0.0f;
-                    s0 = fmaf(a0, xa0.x, s0); s1 = fmaf(a1, xa0.y, s1); s0 = fmaf(a2, xa0.z, s0); s1 = fmaf(a3, xa0.w, s1);
-                    s0 = fmaf(a4, xa1.x, s0); s1 = fmaf(a5, xa1.y, s1); s0 = fmaf(a6, xa1.z, s0); s1 = fmaf(a7, xa1.w, s1);
-                    s0 = fmaf(b0, xb0.x, s0); s1 = fmaf(b1, xb0.y, s1); s0 = fmaf(b2, xb0.z, s0); s1 = fmaf(b3, xb0.w, s1);
-                    s0 = fmaf(b4, xb1.x, s0); s1 = fmaf(b5, xb1.y, s1); s0 = fmaf(b6, xb1.z, s0); s1 = fmaf(b7, xb1.w, s1);
-                    s0 = fmaf(c0, xc0.x, s0); s1 = fmaf(c1, xc0.y, s1); s0 = fmaf(c2, xc0.z, s0); s1 = fmaf(c3, xc0.w, s1);
-                    s0 = fmaf(c4, xc1.x, s0); s1 = fmaf(c5, xc1.y, s1); s0 = fmaf(c6, xc1.z, s0); s1 = fmaf(c7, xc1.w, s1);
-                    s0 = fmaf(d0, xd0.x, s0); s1 = fmaf(d1, xd0.y, s1); s0 = fmaf(d2, xd0.z, s0); s1 = fmaf(d3, xd0.w, s1);
-                    s0 = fmaf(d4, xd1.x, s0); s1 = fmaf(d5, xd1.y, s1); s0 = fmaf(d6, xd1.z, s0); s1 = fmaf(d7, xd1.w, s1);
-                    acc[t] = s0 + s1;
+                for (int t = 0; t < MAX_R; ++t) {
+                    if (t < nr) {
+                        const float4* xt = x4 + size_t(t) * size_t(stride4);
+                        const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
+                        const float4 xb0 = xt[2 * i1 + 0], xb1 = xt[2 * i1 + 1];
+                        const float4 xc0 = xt[2 * i2 + 0], xc1 = xt[2 * i2 + 1];
+                        const float4 xd0 = xt[2 * i3 + 0], xd1 = xt[2 * i3 + 1];
+                        float s0 = acc[t], s1 = 0.0f;
+                        s0 = fmaf(a0, xa0.x, s0); s1 = fmaf(a1, xa0.y, s1); s0 = fmaf(a2, xa0.z, s0); s1 = fmaf(a3, xa0.w, s1);
+                        s0 = fmaf(a4, xa1.x, s0); s1 = fmaf(a5, xa1.y, s1); s0 = fmaf(a6, xa1.z, s0); s1 = fmaf(a7, xa1.w, s1);
+                        s0 = fmaf(b0, xb0.x, s0); s1 = fmaf(b1, xb0.y, s1); s0 = fmaf(b2, xb0.z, s0); s1 = fmaf(b3, xb0.w, s1);
+                        s0 = fmaf(b4, xb1.x, s0); s1 = fmaf(b5, xb1.y, s1); s0 = fmaf(b6, xb1.z, s0); s1 = fmaf(b7, xb1.w, s1);
+                        s0 = fmaf(c0, xc0.x, s0); s1 = fmaf(c1, xc0.y, s1); s0 = fmaf(c2, xc0.z, s0); s1 = fmaf(c3, xc0.w, s1);
+                        s0 = fmaf(c4, xc1.x, s0); s1 = fmaf(c5, xc1.y, s1); s0 = fmaf(c6, xc1.z, s0); s1 = fmaf(c7, xc1.w, s1);
+                        s0 = fmaf(d0, xd0.x, s0); s1 = fmaf(d1, xd0.y, s1); s0 = fmaf(d2, xd0.z, s0); s1 = fmaf(d3, xd0.w, s1);
+                        s0 = fmaf(d4, xd1.x, s0); s1 = fmaf(d5, xd1.y, s1); s0 = fmaf(d6, xd1.z, s0); s1 = fmaf(d7, xd1.w, s1);
+                        acc[t] = s0 + s1;
+                    }
                 }
             }
         }
@@ -463,7 +471,7 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
             const float a6 = __uint_as_float(wa.w << 16), a7 = __uint_as_float(wa.w & 0xFFFF0000u);
 #pragma unroll
             for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
+                if (t < nr) {
                     const float4* xt = x4 + size_t(t) * size_t(stride4);
                     const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
                     float s = acc[t];
@@ -475,14 +483,14 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
         }
     } else {
         const float4* w4 = reinterpret_cast<const float4*>(wr);
-        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
         const int stride4 = n_in >> 2;
         for (int i = lane; i < n8; i += 32) {
             const int i0 = pow2 ? ((i + rot) & mask) : i;
             const float4 wa0 = __ldg(w4 + 2 * i0 + 0), wa1 = __ldg(w4 + 2 * i0 + 1);
 #pragma unroll
             for (int t = 0; t < MAX_R; ++t) {
-                if (t < rows) {
+                if (t < nr) {
                     const float4* xt = x4 + size_t(t) * size_t(stride4);
                     const float4 xa0 = xt[2 * i0 + 0], xa1 = xt[2 * i0 + 1];
                     float s = acc[t];
@@ -499,7 +507,7 @@ gemv_hip_vec_kernel(const W* __restrict__ w1, const W* __restrict__ w2, const fl
 #endif
 #pragma unroll
     for (int t = 0; t < MAX_R; ++t) {
-        if (t < rows) {
+        if (t < nr) {
             const float s = warp_sum(acc[t]);
             if (lane == 0) yr[size_t(t) * size_t(n_out) + o] = s;
         }
@@ -510,25 +518,32 @@ template<typename W>
 bool try_gemv_hip_vec(const W* w1, const W* w2, const float* x, float* y1, float* y2,
                       int n_in, int n_out1, int n_out2, int rows, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
-    if (rows < 1 || rows > 8 || n_in < 256 || (n_in & 7) != 0) return false;
+    if (rows < 1 || rows > 64 || n_in < 256 || (n_in & 7) != 0) return false;
     if (((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(w1) & 15u) != 0u) ||
         (n_out2 > 0 && ((reinterpret_cast<uintptr_t>(w2) & 15u) != 0u)))
         return false;
     const int tot = n_out1 + n_out2;
-    if (tot <= 1024) {
-        const unsigned grid = (unsigned) ((tot + 1) >> 1);
-        if (rows == 1) gemv_hip_vec_kernel<W, 1, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
-        else if (rows == 2) gemv_hip_vec_kernel<W, 2, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
-        else if (rows <= 4) gemv_hip_vec_kernel<W, 4, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        else gemv_hip_vec_kernel<W, 8, 2><<<grid, 64, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-        return true;
-    }
-    const unsigned grid = (unsigned) ((tot + 3) >> 2);
-    if (rows == 1) gemv_hip_vec_kernel<W, 1, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
-    else if (rows == 2) gemv_hip_vec_kernel<W, 2, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
-    else if (rows <= 4) gemv_hip_vec_kernel<W, 4, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
-    else gemv_hip_vec_kernel<W, 8, 4><<<grid, 128, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+    auto launch_w = [&]<int WAVES>() {
+        const unsigned gx = (unsigned) ((tot + WAVES - 1) / WAVES);
+        constexpr int kThreads = WAVES * 32;
+        if (rows == 1) {
+            gemv_hip_vec_kernel<W, 1, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 1);
+        } else if (rows == 2) {
+            gemv_hip_vec_kernel<W, 2, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, 2);
+        } else if (rows <= 4) {
+            gemv_hip_vec_kernel<W, 4, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else if (rows <= 8) {
+            gemv_hip_vec_kernel<W, 8, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else if (rows <= 16) {
+            gemv_hip_vec_kernel<W, 16, WAVES><<<dim3(gx, 1u), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        } else {
+            const unsigned gy = (unsigned) ((rows + 31) >> 5);
+            gemv_hip_vec_kernel<W, 32, WAVES><<<dim3(gx, gy), kThreads, 0, s>>>(w1, w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        }
+    };
+    if (tot <= 1024) launch_w.template operator()<2>();
+    else launch_w.template operator()<4>();
     return true;
 #else
     (void) w1; (void) w2; (void) x; (void) y1; (void) y2;
@@ -1880,8 +1895,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             }
 #pragma unroll
             for (int o = WARP / 2; o > 0; o >>= 1) {
-                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                const float b = hip_xor_lane_f(best, o);
+                const int a = hip_xor_lane_i(at, o);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
             if (at >= n_expert) at = j < n_expert ? j : 0;
@@ -1924,8 +1939,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
                 if (pick[k] > best) best = pick[k], at = lane + k * WARP;
 #pragma unroll
             for (int o = WARP / 2; o > 0; o >>= 1) {
-                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                const float b = hip_xor_lane_f(best, o);
+                const int a = hip_xor_lane_i(at, o);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
             if (at >= n_expert) at = j < n_expert ? j : 0;
@@ -1945,7 +1960,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
         float mx_c = ok ? mine : -INFINITY;
 #pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, hip_xor_lane_f(mx_c, o));
         const float wc = (ok && isfinite(mx_c)) ? expf(mine - mx_c) : 0.0f;
         mine = wc;
         sum = warp_sum(wc);
@@ -1968,6 +1983,93 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
 }
+
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+// 1-wave (32-thread, 0-barrier, 0-LDS) softmax router for n_expert == 256, gate == 0, no bias/escale,
+// bias_from_rank == 0, n_used <= 16. Each lane owns 8 experts (strided by 32 for 100% coalesced loads),
+// computing max, exp/sum, and Top-K purely in registers via DPP shuffles (eliminates 17 __syncthreads()/launch!).
+__global__ void __launch_bounds__(32)
+route_256_softmax_hip_kernel(const float* __restrict__ logits, int n_used, int rows, float in_scale,
+                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
+    const int row = (int) blockIdx.x;
+    if (row >= rows) return;
+    const int lane = (int) threadIdx.x;
+    const float* lg = logits + (size_t) row * 256u;
+
+    float raw[8];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        raw[k] = lg[lane + (k << 5)] * in_scale;
+        mx = fmaxf(mx, raw[k]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, hip_xor_lane_f(mx, o));
+
+    float e[8];
+    float sm = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        e[k] = expf(raw[k] - mx);
+        sm += e[k];
+    }
+    const float tot = warp_sum(sm);
+    const float inv = 1.0f / tot;
+
+    float pick[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float p = e[k] * inv;
+        pick[k] = (p > -INFINITY) ? p : -FLT_MAX;
+    }
+
+    float sum = 0.0f;
+    float my_w = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < n_used; ++j) {
+        float bv = pick[0];
+        int bi = lane;
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            const float vk = pick[k];
+            const int ik = lane + (k << 5);
+            if (vk > bv || (vk == bv && ik < bi)) {
+                bv = vk;
+                bi = ik;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = hip_xor_lane_f(bv, o);
+            const int oi = hip_xor_lane_i(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        const int at = (bi >= 0 && bi < 256) ? bi : j;
+        const float pw = (bv >= 0.0f && isfinite(bv)) ? bv : 0.0f;
+        if ((at & 31) == lane) {
+            const int slot = at >> 5;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k == slot) pick[k] = -INFINITY;
+            }
+        }
+        sum += pw;
+        if (lane == j) {
+            my_w = pw;
+            my_id = at;
+        }
+    }
+    if (lane >= n_used) return;
+    float v = my_w;
+    if (norm) v /= fmaxf(sum, 6.103515625e-5f);
+    if (w_scale != 0.0f) v *= w_scale;
+    ids[(size_t) row * (size_t) n_used + (size_t) lane] = my_id;
+    w[(size_t) row * (size_t) n_used + (size_t) lane] = v;
+}
+#endif
 
 template<int PER>
 __global__ void route_consensus_kernel(const float* __restrict__ logits, const void* const* __restrict__ slots,
@@ -2166,34 +2268,25 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     __shared__ float part[8];
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
-    // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
-    float scale = 1.0f;
-    if (eps >= 0.0f) {
-        float ss = 0.0f;
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
-        ss = block_sum(ss, part);
-        scale = 1.0f / sqrtf(ss / float(dim) + eps);
-    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
     const int tok = blockIdx.x / heads;
     // at_stride: a row of its own sequence, its turn at[tok * at_stride] (head_norm_rope_rows())
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
-    const bool norm_pair = n_rot < 0;
-    const int rot = norm_pair ? -n_rot : n_rot;
-    const int half = rot / 2;
+    const int half = n_rot / 2;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        if (i >= rot) {
+        if (i >= n_rot) {
             yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
             continue;
         }
-        const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
-        const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
-        const int i0 = norm_pair ? (2 * j) : j;
-        const int i1 = norm_pair ? (2 * j + 1) : (j + half);
+        const int j = i < half ? i : i - half;
         const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
         const float turn = p * powf(theta_scale, float(j));
         const float theta = freq ? turn / freq[j] : turn;
-        const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
-        const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
+        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
         if constexpr (YARN) {
             // ggml's rope_yarn: the interpolated angle, mixed with the extrapolated one by the ramp over the pairs
             // (rope_yarn_ramp: pair j's place between corr_low and corr_high), and the magnitude on cos and sin
@@ -2205,10 +2298,10 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
                 angle = interp * (1.0f - ramp) + theta * ramp;
             }
             const float c = cosf(angle) * yarn.mscale, s = sinf(angle) * yarn.mscale;
-            yr[i] = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+            yr[i] = i < half ? x0 * c - x1 * s : x0 * s + x1 * c;
         } else {
             (void) yarn;
-            yr[i] = first ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+            yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
         }
     }
 }
@@ -2471,6 +2564,14 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     for (int j = threadIdx.x; j < own; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) o[size_t(own + j) * VALUE_QUERIES] = row[j] * inv;
     for (int j = own + n + threadIdx.x; j < span; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
+    // Zero trailing query-block padding lanes so attn_value_t_body's float4 loads never read uninitialized memory.
+    if (query + 1 == tokens * per) {
+        const int lane_in_blk = query % VALUE_QUERIES;
+        for (int pad = lane_in_blk + 1; pad < VALUE_QUERIES; ++pad) {
+            float* op = o + (pad - lane_in_blk);
+            for (int j = threadIdx.x; j < span; j += blockDim.x) op[size_t(j) * VALUE_QUERIES] = 0.0f;
+        }
+    }
 }
 
 __global__ void attn_softmax_kernel(float* score, int n_keys, long long pos, int first, int tokens, int window,
@@ -3584,7 +3685,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     float sum = 0.0f;
     const auto one = [&](float v, int i) {
         if (v == m) at = min(at, i);
-        if (v > m - 20.0f) sum += expf(v - m);
+        if (v - m > -20.0f) sum += expf(v - m);
     };
 #pragma unroll 4
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
@@ -3871,13 +3972,14 @@ __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restric
 // few terms a lane and a sum over the warp.  The block walks the tokens, and no warp waits for another.
 // s[i + dim * j] holds key dimension i of column j.  out gets the output before its norm.  decay and share are
 // what gdn_gates_kernel left.  dim is a multiple of 32.
+template <GdnHeadMap MAP>
 __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                const float* __restrict__ share, float* __restrict__ s,
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
                                                uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);   // blocks a head
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;   // a whole warp: the last block of a head whose columns do not fill it
@@ -3912,11 +4014,13 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
     if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 }
 
+template <GdnHeadMap MAP>
 __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                  const float* __restrict__ share, float* __restrict__ s, float* __restrict__ out,
                                  int dim, int n_head, int k_heads, int rows, void* __restrict__ snap, size_t stride,
                                  unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt, snap_ovf);
+    gdn_state_body<MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                        snap_ovf);
 }
 
 // gdn_state_kernel with the warp's column in registers, PER values a lane, for the whole walk over the tokens:
@@ -3924,14 +4028,14 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                    void* __restrict__ snap, size_t stride, unsigned snaps,
                                                    int snap_fmt, uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;
@@ -3989,26 +4093,26 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                      void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
-                            snap_ovf);
+    gdn_state_reg_body<PER, MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                                 snap_ovf);
 }
 
 // gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
 // interleave, and they share the token's query and key reads.  Each column's products and sums are gdn_state_reg_body's,
 // in its order, so the result is the same bits.  On an RX 5700 XT (HIP, gfx1010) Qwen4-35B-A3B's 30 GDN layers' scans of
 // a 6,000-token prompt took 386-405 ms with two columns a warp and 8 a block, 769 ms with one and 32 (gdn_step_impl()).
-template <int PER, int NC>
+template <int PER, int NC, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                        float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                        float* __restrict__ snap, size_t stride, unsigned snaps) {
     const int nw = int(blockDim.x / WARP), per_head = dim / (NC * nw);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = ((blockIdx.x % per_head) * nw + int(threadIdx.x / WARP)) * NC;   // this warp's columns: j .. j + NC - 1
     const int lane = threadIdx.x & (WARP - 1);
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
@@ -4087,7 +4191,7 @@ gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ 
 
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                       const SeqStates seqs, float* __restrict__ out, int dim, int n_head, int k_heads) {
@@ -4100,11 +4204,11 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     if constexpr (PER > 0)
-        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
-                                seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_reg_body<PER, MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0,
+                                     sn, seqs.snap_fmt, seqs.snap_ovf);
     else
-        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
-                       seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_body<MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                            seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
@@ -5235,9 +5339,19 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     if (rows <= 0) return;
     if (n_expert > ROUTE_PER * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
         throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+    if (WARP == 32 && n_expert == 256 && gate == 0 && !bias && !escale && bias_from_rank == 0 && n_used >= 1 &&
+        n_used <= 16) {
+        route_256_softmax_hip_kernel<<<(unsigned) rows, 32, 0, cs(stream)>>>(
+            logits, n_used, rows, in_scale, norm, w_scale, ids, w);
+        return;
+    }
+#endif
     const auto launch = [&](auto kernel) {
-        kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
-                                                               escale, norm, w_scale, ids, w, bias_from_rank);
+        // Launch 1 warp per CTA for small batches (rows <= 32) so tokens spread across CUs/SMs in parallel.
+        const int bdim = (rows <= 32) ? WARP : 256;
+        kernel<<<grid(rows * WARP, bdim), bdim, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
+                                                                 escale, norm, w_scale, ids, w, bias_from_rank);
     };
     if (n_expert <= 2 * WARP) launch(route_kernel<2>);
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);
@@ -6517,7 +6631,7 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
 }
 #endif
 
-template <bool SIGMOID>
+template <bool SIGMOID, GdnHeadMap MAP>
 static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt,
@@ -6536,21 +6650,21 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
     switch (dim / WARP) {
-    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 1: gdn_state_reg_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 2: gdn_state_reg_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 4:
         if (pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
-            gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
+            gdn_state_multi_kernel<4, 2, MAP><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
                                                                                           k_heads, rows, static_cast<float*>(snap), stride, sn);
             break;
         }
-        gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+        gdn_state_reg_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 8: gdn_state_reg_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
+    default: gdn_state_kernel<MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn, snap_fmt, snap_ovf);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
@@ -6559,15 +6673,29 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
               void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                         stride, snaps, snap_fmt, snap_ovf);
+    gdn_step_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
+                                             norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
                       const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
                       void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                        stride, snaps, snap_fmt, snap_ovf);
+    gdn_step_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
+                                            norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
+}
+
+// gdn_step() with the architecture's head map (gdn_head_map.hpp).  Qwen35's own map is the modulo, so its calls
+// land on the same instantiation gdn_step() uses; nothing else about the launch changes.
+void gdn_step_mapped(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+                     const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
+                     void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf,
+                     GdnHeadMap map) {
+    if (map == GdnHeadMap::interleave)
+        gdn_step_impl<false, GdnHeadMap::interleave>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads,
+                                                     rows, norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
+    else
+        gdn_step_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads,
+                                                 rows, norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
@@ -6583,7 +6711,7 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-template <bool SIGMOID>
+template <bool SIGMOID, GdnHeadMap MAP>
 static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                                const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                                int n_head, int k_heads, int rows, float norm_eps, void* stream) {
@@ -6596,11 +6724,11 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
     const dim3 blocks(unsigned(n_head * ((dim + columns - 1) / columns)), unsigned(seqs.n));
     const int threads = columns * WARP;
     switch (dim / WARP) {
-    case 1: gdn_state_seqs_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 2: gdn_state_seqs_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 4: gdn_state_seqs_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
+    case 1: gdn_state_seqs_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 2: gdn_state_seqs_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 4: gdn_state_seqs_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 8: gdn_state_seqs_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    default: gdn_state_seqs_kernel<0, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
@@ -6608,15 +6736,27 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
 void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                    float norm_eps, void* stream) {
-    gdn_step_seqs_impl<false>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
-                              stream);
+    gdn_step_seqs_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads,
+                                                  rows, norm_eps, stream);
 }
 
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream) {
-    gdn_step_seqs_impl<true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
-                             stream);
+    gdn_step_seqs_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads,
+                                                 rows, norm_eps, stream);
+}
+
+// gdn_step_seqs() with the architecture's head map (gdn_head_map.hpp), as gdn_step_mapped() is to gdn_step().
+void gdn_step_seqs_mapped(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                          const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                          int n_head, int k_heads, int rows, float norm_eps, void* stream, GdnHeadMap map) {
+    if (map == GdnHeadMap::interleave)
+        gdn_step_seqs_impl<false, GdnHeadMap::interleave>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head,
+                                                          k_heads, rows, norm_eps, stream);
+    else
+        gdn_step_seqs_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head,
+                                                      k_heads, rows, norm_eps, stream);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

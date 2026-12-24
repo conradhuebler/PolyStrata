@@ -1,5 +1,6 @@
 // metal/poly_tests/hw_topo_test.cpp - Unit tests for IOKit Metal physical topology probe,
 // closed-form occupancy scaling equations, STRATA_METAL_AUTOTUNE, and STRATA_METAL_TEST_GPU_CORES.
+#include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "quantized.hpp"
 #include "strata/gpu/metal.hpp"
@@ -17,6 +18,7 @@ static_assert(noexcept(metal_autotune_enabled()), "metal_autotune_enabled() must
 static_assert(noexcept(metal_prefill_fuse_enabled()), "metal_prefill_fuse_enabled() must be noexcept");
 static_assert(noexcept(metal_serve_warmup_enabled()), "metal_serve_warmup_enabled() must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
+static_assert(noexcept(is_apple9_m4_tier(hw_topo())), "is_apple9_m4_tier() must be noexcept");
 static_assert(noexcept(metal_dedup_max_count()), "metal_dedup_max_count() must be noexcept");
 
 namespace {
@@ -412,6 +414,118 @@ void test_serve_warmup_env() {
     else unsetenv("STRATA_METAL_TEST_GPU_CORES");
 }
 
+void test_a10_step_wave_and_widem_verify_gates() {
+    using strata::poly::metal_dense_a10_set_override;
+    using strata::poly::metal_step_parallel_wave_enabled;
+    using strata::poly::metal_step_parallel_wave_set_override;
+    using strata::poly::metal_widem_verify_enabled;
+    using strata::poly::metal_widem_verify_set_override;
+
+    const MetalHwTopo orig = hw_topo();
+    const bool prev_opt = strata::gpu::metal::optimize();
+
+    // Default OFF when env vars are unset.
+    metal_step_parallel_wave_set_override(-1);
+    metal_widem_verify_set_override(-1);
+    metal_dense_a10_set_override(-1);
+    if (parse_optional_bool_env("STRATA_METAL_STEP_PARALLEL_WAVE") < 0) {
+        CHECK(!step_parallel_wave_flag_on());
+        CHECK(!metal_step_parallel_wave_enabled());
+    }
+    if (parse_optional_bool_env("STRATA_METAL_WIDEM_VERIFY") < 0) {
+        CHECK(!widem_verify_flag_on());
+        CHECK(!metal_widem_verify_enabled());
+    }
+
+    // Strict Apple9 fail-closed: both gates stay false even when overrides and optimize() are ON.
+    strata::gpu::metal::set_optimize(true);
+    metal_dense_a10_set_override(1);
+    metal_step_parallel_wave_set_override(1);
+    metal_widem_verify_set_override(1);
+    CHECK(step_parallel_wave_flag_on());
+    CHECK(widem_verify_flag_on());
+
+    MetalHwTopo fake_a9 = orig;
+    fake_a9.is_apple10 = false;
+    fake_a9.gpu_gen = 16;
+    fake_a9.from_iokit = false;
+    set_hw_topo_override_for_test(&fake_a9);
+    CHECK(!metal_step_parallel_wave_enabled());
+    CHECK(!metal_widem_verify_enabled());
+
+    // Fail-closed on inconsistent gen < 17 or !is_apple10.
+    MetalHwTopo fake_bad_gen = orig;
+    fake_bad_gen.is_apple10 = true;
+    fake_bad_gen.gpu_gen = 16;
+    set_hw_topo_override_for_test(&fake_bad_gen);
+    CHECK(!metal_step_parallel_wave_enabled());
+    CHECK(!metal_widem_verify_enabled());
+
+    MetalHwTopo fake_bad_arch = orig;
+    fake_bad_arch.is_apple10 = false;
+    fake_bad_arch.gpu_gen = 17;
+    set_hw_topo_override_for_test(&fake_bad_arch);
+    CHECK(!metal_step_parallel_wave_enabled());
+    CHECK(!metal_widem_verify_enabled());
+
+    // Apple10 (is_apple10 && gpu_gen >= 17):
+    MetalHwTopo fake_a10 = orig;
+    fake_a10.is_apple10 = true;
+    fake_a10.gpu_gen = 17;
+    fake_a10.from_iokit = false;
+    set_hw_topo_override_for_test(&fake_a10);
+
+    // optimize() == false must keep both gates OFF.
+    strata::gpu::metal::set_optimize(false);
+    CHECK(!metal_widem_verify_enabled());
+    CHECK(!metal_step_parallel_wave_enabled());
+
+    // optimize() == true: WIDEM_VERIFY turns ON with override=1, OFF with override=0.
+    strata::gpu::metal::set_optimize(true);
+    CHECK(metal_widem_verify_enabled());
+    metal_widem_verify_set_override(0);
+    CHECK(!widem_verify_flag_on());
+    CHECK(!metal_widem_verify_enabled());
+
+    // STEP_PARALLEL_WAVE requires metal_dense_a10_enabled() (false when dense_a10 override=0).
+    metal_dense_a10_set_override(0);
+    metal_step_parallel_wave_set_override(1);
+    CHECK(!metal_step_parallel_wave_enabled());
+    metal_step_parallel_wave_set_override(0);
+    CHECK(!step_parallel_wave_flag_on());
+    CHECK(!metal_step_parallel_wave_enabled());
+
+    set_hw_topo_override_for_test(nullptr);
+    metal_step_parallel_wave_set_override(-1);
+    metal_widem_verify_set_override(-1);
+    metal_dense_a10_set_override(-1);
+    strata::gpu::metal::set_optimize(prev_opt);
+}
+
+void test_is_apple9_m4_tier_matrix() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make = [&](bool a10, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+    // Verified Apple9 M4 tier: !apple10, gen>=16, 8..16 cores, (0, 24] GiB RAM.
+    CHECK(is_apple9_m4_tier(make(false, 16, 10, 16)));
+    CHECK(is_apple9_m4_tier(make(false, 16, 8, 16)));
+    CHECK(is_apple9_m4_tier(make(false, 16, 16, 24)));
+    // Unmeasured / out-of-whitelist tiers must remain false.
+    CHECK(!is_apple9_m4_tier(make(false, 15, 10, 16)));  // M3 (gpu_gen < 16)
+    CHECK(!is_apple9_m4_tier(make(false, 16, 10, 32)));  // > 24 GiB RAM
+    CHECK(!is_apple9_m4_tier(make(false, 16, 20, 24)));  // > 16 GPU cores (M4 Pro)
+    CHECK(!is_apple9_m4_tier(make(false, 16, 7, 16)));   // < 8 GPU cores
+    CHECK(!is_apple9_m4_tier(make(false, 16, 10, 0)));   // unknown RAM (0)
+    CHECK(!is_apple9_m4_tier(make(true, 17, 10, 16)));   // Apple10 16 GiB
+    CHECK(!is_apple9_m4_tier(make(true, 17, 20, 64)));   // Apple10 64 GiB
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +536,8 @@ int main() {
     test_gpu_cores_env_parsing();
     test_topo_default_prompt_batch();
     test_serve_warmup_env();
+    test_a10_step_wave_and_widem_verify_gates();
+    test_is_apple9_m4_tier_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

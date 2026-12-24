@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::poly {
 
@@ -59,6 +60,40 @@ inline int burst_window_cap(int opt_window, int rows, bool all_cached, size_t re
     return opt_window;
 }
 
+/// Captured RO-burst verify graph row cap (16 when opt-in Apple10 wide-M verify is enabled, 15 default).
+inline int ro_burst_graph_cap(bool widem_verify) noexcept {
+    return widem_verify ? 16 : 15;
+}
+
+/// Minimum `wlogits_rows_` floor for opt-in Apple10 wide-M verify (0 when disabled -> 0 extra VRAM).
+inline int widem_verify_logit_rows(bool widem_verify, int rows) noexcept {
+    if (!widem_verify || rows <= 0) return 0;
+    return std::min(rows, 16);
+}
+
+/// LM head slice cap inside Engine::burst_window():
+///   default OFF: max(1, min({wlogits_rows, opt_window, 8}))
+///   opt-in ON (with wlogits_rows >= 16): max(1, min(wlogits_rows, 16)) so M=9..16 runs in one LM head pass.
+inline int burst_window_slice_cap(int wlogits_rows, int opt_window, bool widem_verify,
+                                  bool use_picks = false, int d_picks_rows = 0) noexcept {
+    if (widem_verify && wlogits_rows >= 16) {
+        int cap = std::min(wlogits_rows, 16);
+        if (use_picks && d_picks_rows > 0) cap = std::min(cap, d_picks_rows);
+        return std::max(1, cap);
+    }
+    return std::max(1, std::min({wlogits_rows, opt_window, 8}));
+}
+
+/// Clamp a candidate burst verification window against the engine's LIVE max_burst_window() and context/token room.
+/// Returns 0 when live burst capacity no longer exceeds the ordinary decode window `most`, so callers fall back
+/// to normal window/tree decode instead of throwing "burst_window: t out of range" (#719).
+inline int clamp_burst_want(int most, int aimd_win, int live_max_burst, int64_t ctx_room, int64_t tok_room,
+                            int64_t proposed_cap = std::numeric_limits<int64_t>::max()) noexcept {
+    if (most < 1 || aimd_win <= most || live_max_burst <= most) return 0;
+    const int64_t cap =
+        std::min<int64_t>({(int64_t) aimd_win, (int64_t) live_max_burst, proposed_cap, ctx_room, tok_room});
+    return cap > (int64_t) most ? (int) cap : 0;
+}
 class WideCap {
 public:
     static constexpr int kLo = 2;              ///< the cap an answer starts at: the auto window's two tokens

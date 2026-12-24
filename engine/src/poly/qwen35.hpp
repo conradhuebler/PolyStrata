@@ -1,29 +1,40 @@
-// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 (dense "qwen35" and routed-expert "qwen35moe"), and the models
+// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), and the models
 // trained from them.
 //
 // One residual stream.  Three layers in four have a recurrent attention, the gated delta net; the fourth has
 // attention over the keys and values of every token so far, with a rotary embedding and a gate on its output.
-// Every layer's FFN is either a standard dense SwiGLU FFN ("qwen35") or routed experts with a gated shared one
-// ("qwen35moe").  One more block after the model's, with the plain attention, guesses a token ahead.
+// Every layer's FFN is routed experts with a gated shared one.  One more block after the model's, with the plain
+// attention, guesses a token ahead.
 #pragma once
 
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "gdn_head_map.hpp"
 #include "gdn_mma_control.hpp"
 
 namespace strata::poly {
 
-class Qwen35 final : public Engine {
+class Qwen35 : public Engine {
 public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
     std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
-    bool sees() const override { return !clover_ && has_mrope_; }
-    bool card_cache_bias() const override { return !dense_; }
+    bool sees() const override { return !clover_; }
+    bool card_cache_bias() const override { return true; }
 
 protected:
+    /// Which key head a value head of the gated delta net reads (gdn_head_map.hpp).  An architecture whose
+    /// llama.cpp graph pairs them another way says so; load_geometry() resolves it once, before any launch.
+    virtual GdnHeadMap gdn_head_map() const { return GdnHeadMap::modulo; }
+    /// A layer's delta-net beta and alpha, as its file gives them: two projections, or - Qwen3Next's file - one
+    /// fused projection whose halves the subclass takes out (qwen3next.hpp).
+    virtual void load_gdn_ba(int il, Dev& alpha, Dev& beta);
+    /// Whether the file must name the rotary embedding's axes.  A model that reads no pictures can leave the key
+    /// out: every pair turns by the position, which is what the sections_ = 1 default means.
+    virtual bool rope_sections_required() const { return true; }
+
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
@@ -42,7 +53,14 @@ protected:
 #endif
     int widest() const override;
     int streams() const override { return 1; }
-    bool supports_moe_agg() const override { return !dense_; }
+    uint64_t subsystem_vram_bytes() const override {
+        uint64_t total = 0;
+        for (const auto& p : basinkvs_) {
+            if (p) total = vram_saturating_add(total, p->vram_bytes());
+        }
+        return total;
+    }
+    bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void prefetch_layer(int il, int n) override;
@@ -78,6 +96,11 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+
+    /// The gated delta net's shape (load_geometry()) and the head map it resolved: a subclass that reads a file
+    /// whose beta/alpha it must split indexes these itself.
+    int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
+    GdnHeadMap gdn_map_ = GdnHeadMap::modulo;
 
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
@@ -119,7 +142,6 @@ private:
         block_q4_0* h_v_q4     = nullptr;
         int next_attn = -1;   ///< for a layer: the next attention layer (kv-resident's prefetch target), or -1
         int basin_layer = -1; ///< index into basinkv_ for full-attention layers when --basinkv is enabled
-        Dev ffn_gate, ffn_up, ffn_down;   ///< dense SwiGLU FFN ("qwen35")
         Dev sh_gate_inp;   ///< the shared expert's gate
     };
 
@@ -146,17 +168,16 @@ private:
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
     bool basinkv_on() const { return opt_.basinkv; }
 
-    void gdn(Block& B, int n, const void* xq_in, bool xq_is_half);
+    void gdn(Block& B, int n);
     void gdn_block_pass(Block& B, int n);
-    void dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
-    void attn(Block& B, int il, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn(Block& B, int il, int64_t pos, int n);
     void attn_block_pass(Block& B, int il, int64_t pos, int n);
-    void attn_rows(Block& B, int il, int n, const void* xq_in, bool xq_is_half);
-    void attn_store(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn_rows(Block& B, int il, int n);
+    void attn_store(Block& B, int64_t pos, int n);
     void store_ring(Block& B, int64_t pos, int n, const float* k, const float* v);
-    void attn_run(Block& B, int il, int64_t pos, int n, bool whole, const void* xq_in, bool xq_is_half);
+    void attn_run(Block& B, int il, int64_t pos, int n, bool whole);
     void attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out);
-    void attn_basinkv(Block& B, int il, int64_t pos, int n, bool whole, const void* xq_in, bool xq_is_half);
+    void attn_basinkv(Block& B, int il, int64_t pos, int n, bool whole);
     void attn_basinkv_exact(Block& B, int64_t pos, int n, bool whole, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
@@ -166,8 +187,6 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
-    bool dense_ = false;          ///< a dense Qwen3.5 file (architecture "qwen35", n_expert_ == 0): SwiGLU FFN
-    bool has_mrope_ = true;       ///< the file declares MRoPE sections (vision input enabled)
     bool clover_ = false;         ///< a Clover file (architecture clover_moe): text only, its ssm_a is A_log itself
     int mask_ = -1;               ///< Clover's mask token, which its block of guesses is filled with; -1: no block
     float coreset_ = 0.f;         ///< Clover: a block's tokens choose among the experts of this share of its weight
@@ -180,7 +199,6 @@ private:
     int64_t axes_pos_ = -1;           ///< the call axes_ holds: its first row, its rows and the pictures it was
     int axes_n_ = 0;                  ///< made for (images_set_)
     uint64_t axes_set_ = 0;
-    int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
     size_t kv_rs_ = 0;   ///< q8_0 on CUDA: the codes of every attention layer's key and value a row (Kvq8::rs)
     GdnMmaControl gdn_mma_;           ///< captured request and per-engine capability (STRATA_GDN_MMA=1)
