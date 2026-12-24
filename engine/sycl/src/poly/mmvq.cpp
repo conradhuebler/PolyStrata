@@ -1485,9 +1485,10 @@ template <class Fn> void mmq_by_type(int type, Fn&& f) {
 sycl::half* kept_halves(const void* w, int type, int64_t rows, int64_t cols, void* stream) {
     static std::mutex m;
     static std::unordered_map<const void*, sycl::half*> kept;
-    static size_t room = 0, used = 0;
-    static bool asked = false;
+    struct Room { size_t room = 0, used = 0; bool asked = false; };
+    static std::unordered_map<sycl::device, Room> rooms;   // a card each
     std::lock_guard<std::mutex> lock(m);
+    auto& [room, used, asked] = rooms[q(stream).q.get_device()];
     auto it = kept.find(w);
     if (it != kept.end()) return it->second;
     if (!asked) {

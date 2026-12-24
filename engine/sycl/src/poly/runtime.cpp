@@ -9,7 +9,11 @@
 //   - device memory is device USM; host memory is host USM (pinned, readable by the GPU at the same address);
 //   - an Event is the barrier event submitted on the stream at record time;
 //   - capture records the stream's commands into a sycl_ext_oneapi_graph command graph.
-// One GPU: device 0 of what the SYCL runtime sees (ONEAPI_DEVICE_SELECTOR picks it).
+// The cards are the GPUs of the default device's kind that the SYCL runtime sees (ONEAPI_DEVICE_SELECTOR picks them),
+// that device first.  One card uses dpct's default queue.  Several share one context, so that pinned host memory is
+// every card's, and have a default queue each; a thread's card is set_device()'s, 0 until then, as CUDA's.  Nothing
+// is copied from card to card directly (device_can_access_peer() says no): a layer split hands its rows on through
+// host memory.
 #include "strata/gpu/runtime.hpp"
 
 #include <sycl/sycl.hpp>
@@ -73,7 +77,31 @@ std::atomic<bool> g_ending{false};
 [[noreturn]] void held() {
     for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
 }
-sycl::queue& any_queue() { return dpct::get_in_order_queue(); }   // ExitDrain's way to it
+struct Cards {
+    std::vector<sycl::device> dev;
+    std::vector<std::unique_ptr<sycl::queue>> q;   // empty with one card: dpct's
+};
+Cards& cards() {
+    static Cards* const c = [] {   // never destroyed: ExitDrain and late threads may still come
+        auto* n = new Cards;
+        const sycl::device first = dpct::get_in_order_queue().get_device();
+        n->dev.push_back(first);
+        if (first.is_gpu())
+            for (const sycl::device& d : first.get_platform().get_devices(sycl::info::device_type::gpu))
+                if (d != first && d.get_info<sycl::info::device::name>() == first.get_info<sycl::info::device::name>())
+                    n->dev.push_back(d);
+        if (n->dev.size() > 1) {
+            const sycl::context ctx(n->dev);
+            for (const sycl::device& d : n->dev)
+                n->q.push_back(std::make_unique<sycl::queue>(ctx, d, sycl::property::queue::in_order()));
+        }
+        return n;
+    }();
+    return *c;
+}
+thread_local int g_card = 0;
+sycl::queue& card_queue(int k) { Cards& c = cards(); return c.q.empty() ? dpct::get_in_order_queue() : *c.q[(size_t) k]; }
+sycl::queue& any_queue() { return card_queue(g_card); }   // ExitDrain's way to it
 sycl::queue& default_queue() {
     if (g_ending.load(std::memory_order_acquire)) held();
     return any_queue();
@@ -142,7 +170,8 @@ template <class F> Error guarded(F&& f) {
 
 // every stream the engine made, and the default one: CUDA's synchronous calls order against all of them
 void wait_all() {
-    default_queue().wait_and_throw();
+    (void) default_queue();   // held here once the process ends
+    for (int k = 0; k < (int) cards().dev.size(); ++k) card_queue(k).wait_and_throw();
     std::lock_guard<std::mutex> lk(streams_mu());
     for (sycl::queue* q : streams()) q->wait_and_throw();
 }
@@ -206,10 +235,11 @@ struct ExitDrain {
             for (int round = 0; round < 8; ++round) {
                 bool empty = true;
                 try {
-                    any_queue().wait();
+                    const int n = (int) cards().dev.size();
+                    for (int k = 0; k < n; ++k) card_queue(k).wait();
                     std::lock_guard<std::mutex> lk(streams_mu());
                     for (sycl::queue* q : streams()) q->wait();
-                    empty = any_queue().ext_oneapi_empty();
+                    for (int k = 0; k < n; ++k) empty = empty && card_queue(k).ext_oneapi_empty();
                     for (sycl::queue* q : streams()) empty = empty && q->ext_oneapi_empty();
                 } catch (...) {
                     break;
@@ -244,10 +274,15 @@ const char* error_string(Error e) {
     }
 }
 
-Error get_device(int* dev) { *dev = 0; return kSuccess; }
-Error set_device(int dev) { return dev == 0 ? kSuccess : fail(kErrorInvalidValue); }
+static bool card_ok(int dev) { return dev >= 0 && dev < (int) cards().dev.size(); }
+Error get_device(int* dev) { *dev = g_card; return kSuccess; }
+Error set_device(int dev) {
+    if (!card_ok(dev)) return fail(kErrorInvalidValue);
+    g_card = dev;
+    return kSuccess;
+}
 Error device_count(int* n) {
-    *n = 1;
+    *n = (int) cards().dev.size();
     return kSuccess;
 }
 Error device_synchronize() { return guarded([] { wait_all(); }); }
@@ -268,9 +303,9 @@ Error mem_get_info(size_t* free_b, size_t* total_b) {
 }
 
 Error get_device_properties(DeviceProp* p, int dev) {
-    if (dev != 0) return fail(kErrorInvalidValue);
+    if (!card_ok(dev)) return fail(kErrorInvalidValue);
     return guarded([&] {
-        sycl::device d = default_queue().get_device();
+        const sycl::device& d = cards().dev[(size_t) dev];
         *p = DeviceProp{};
         std::snprintf(p->name, sizeof p->name, "%s", d.get_info<sycl::info::device::name>().c_str());
         p->multiProcessorCount = (int) d.get_info<sycl::info::device::max_compute_units>();
@@ -280,17 +315,17 @@ Error get_device_properties(DeviceProp* p, int dev) {
     });
 }
 Error device_integrated(int* v, int dev) {
-    if (dev != 0) return fail(kErrorInvalidValue);
+    if (!card_ok(dev)) return fail(kErrorInvalidValue);
     *v = integrated() ? 1 : 0;
     return kSuccess;
 }
 Error device_sm_count(int* v, int dev) {
-    if (dev != 0) return fail(kErrorInvalidValue);
-    return guarded([&] { *v = (int) default_queue().get_device().get_info<sycl::info::device::max_compute_units>(); });
+    if (!card_ok(dev)) return fail(kErrorInvalidValue);
+    return guarded([&] { *v = (int) cards().dev[(size_t) dev].get_info<sycl::info::device::max_compute_units>(); });
 }
 Error device_clock_khz(int* v, int dev) {
-    if (dev != 0) return fail(kErrorInvalidValue);
-    return guarded([&] { *v = (int) default_queue().get_device().get_info<sycl::info::device::max_clock_frequency>() * 1000; });
+    if (!card_ok(dev)) return fail(kErrorInvalidValue);
+    return guarded([&] { *v = (int) cards().dev[(size_t) dev].get_info<sycl::info::device::max_clock_frequency>() * 1000; });
 }
 Error runtime_version(int* v) { *v = 0; return kSuccess; }
 Error device_can_access_peer(int* v, int, int) { *v = 0; return kSuccess; }
@@ -395,7 +430,7 @@ Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, 
     });
 }
 Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s) {
-    if (dst_dev != 0 || src_dev != 0) return fail(kErrorUnsupported);
+    if (dst_dev != src_dev) return fail(kErrorUnsupported);
     return memcpy_async(dst, src, bytes, kDeviceToDevice, s);
 }
 
