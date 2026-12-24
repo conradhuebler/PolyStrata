@@ -454,6 +454,29 @@ void xe2_bits() {
         });
         run("ESIMD Q8_0, one matrix", total, [&](float* y) { native_mmvq(8, w.p, xq.p, y, 3072, total, 1, nullptr); });
     }
+    struct K { int ty, in, out; size_t bytes, half[2]; };   // where the blocks' scales are
+    for (const K& k : {K{10, 2560, 1536, 84, {80, 82}}, K{11, 6144, 640, 110, {108, 108}}, K{11, 512, 2560, 110, {108, 108}}, K{14, 2560, 1024, 210, {208, 208}}}) {
+        const int n = 6;
+        const size_t mat = size_t(k.in) / 256 * k.out * k.bytes, step = (mat + 255) / 256 * 256;
+        std::vector<uint8_t> code(step * n);
+        for (auto& c : code) c = uint8_t(rng());
+        for (int m = 0; m < n; ++m)
+            for (size_t at = 0; at < mat; at += k.bytes)
+                for (size_t h : k.half) { const uint16_t v = uint16_t(0x1000 + rng() % 0x1000); std::memcpy(&code[step * m + at + h], &v, 2); }
+        Dv<uint8_t> w(code), xq(size_t(n) * k.in / 32 * 36);
+        Dv<float> x(rnd(size_t(n) * k.in));
+        native_quantize_q8_1(x.p, xq.p, k.in, n, nullptr);
+        run(("ESIMD type " + std::to_string(k.ty) + ", " + std::to_string(k.in) + " inputs").c_str(), k.out, [&](float* y) { native_mmvq(k.ty, w.p, xq.p, y, k.in, k.out, 1, nullptr); });
+        std::vector<const void*> tab;
+        for (int m = 0; m < n; ++m) tab.push_back(w.p + step * m);
+        Dv<const void*> dt(tab);
+        Dv<int32_t> di(std::vector<int32_t>{4, 0, 5, 1, 3, 2});
+        run("  the same by ids", size_t(n) * k.out, [&](float* y) {
+            MmvqIds i{};
+            i.table = dt.p, i.ids = di.p, i.x = xq.p, i.x_stride = size_t(k.in) / 32 * 36, i.x_every = 1, i.y = y, i.y_stride = size_t(k.out);
+            native_mmvq_ids(k.ty, i, n, k.in, k.out, nullptr);
+        });
+    }
     for (const auto& [in, out] : std::vector<std::pair<int, int>>{{768, 4096}, {4096, 768}}) {
         const int n = 10;
         std::vector<uint8_t> code(size_t(n) * in * out / 32 * 17);

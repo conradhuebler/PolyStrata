@@ -16,6 +16,22 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
 
+/// y = W x for Q2_K, Q3_K and Q6_K matrices (ggml types 10, 11, 14): one at w, or with a table the `count` matrices
+/// table[ids[j]] + offset times the vectors x + j / x_every * x_stride into y + j * y_stride (MmvqIds).
+struct KProduct {
+    const void* w = nullptr;
+    const void* const* table = nullptr;
+    const int32_t* ids = nullptr;
+    size_t offset = 0;
+    const void* x = nullptr;
+    size_t x_stride = 0;
+    int x_every = 1;
+    float* y = nullptr;
+    size_t y_stride = 0;
+    int count = 1;
+};
+bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
+
 /// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs rounded to 8 bits.  Whether they take rows
 /// of K values in the room xq: the rows' writers (nemochonk_kernels.cpp) and mxfp4_grouped() ask the same.
 /// STRATA_SYCL_XE2_PROMPT=0: never.

@@ -1,4 +1,5 @@
-// engine/sycl/src/poly/mmvq_xe2.cpp - a decoded token's Q8_0 and MXFP4 products on Battlemage, in ESIMD.
+// engine/sycl/src/poly/mmvq_xe2.cpp - a decoded token's Q8_0, MXFP4, Q2_K, Q3_K and Q6_K products on Battlemage,
+// in ESIMD.
 //
 // mmvq.cpp's kernels gather a few bytes a lane, and reach 330 to 420 GB/s on an Arc Pro B70; loads of 512 bytes reach
 // 560 to 590.  Here a hardware thread holds the input in registers and reads its weight rows with such loads, in the
@@ -30,13 +31,13 @@ template <class F, int... I> XE_AI inline void unroll_(F&& f, std::integer_seque
 template <int N, class F> XE_AI inline void unroll(F&& f) { unroll_(f, std::make_integer_sequence<int, N>{}); }
 
 // N dwords at a dword-aligned address in the largest loads there are
-template <int N, int AT = 0, int M> XE_AI inline void load_dwords(const int* p, simd<int, M>& to) {
+template <int N, int MOST = 128, int AT = 0, int M> XE_AI inline void load_dwords(const int* p, simd<int, M>& to) {
     if constexpr (AT < N) {
-        constexpr int left = N - AT, n = left >= 128 ? 128 : left >= 64 ? 64 : left >= 32 ? 32 : left >= 16 ? 16 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+        constexpr int left = N - AT, n = left >= 128 && MOST >= 128 ? 128 : left >= 64 ? 64 : left >= 32 ? 32 : left >= 16 ? 16 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
         // loads of more than 64 dwords need an address that is a multiple of 8
         constexpr int k = n == 128 ? 8 : 4;
         to.template select<n, 1>(AT) = es::block_load<int, n>(p + AT, es::properties{es::alignment<k>});
-        load_dwords<N, AT + n>(p, to);
+        load_dwords<N, MOST, AT + n>(p, to);
     }
 }
 
@@ -304,6 +305,176 @@ template <int NB> struct GroupedKernel {
     }
 };
 
+// ---- Q2_K, Q3_K, Q6_K: blocks of 256 values.  Lane s of mmvq.cpp's 16 lanes a block is element s; the even blocks are
+// lanes 0..15 of the sub-group (a0), the odd ones 16..31 (a1).  An input of 6144 values does not fit a thread's
+// registers, so it goes piece by piece, PB blocks, over the thread's rows.
+struct KX {   // eight Q8_1 blocks, a weight block's inputs
+    simd<int, 16> v[4];       // v[g]: the values of blocks g and 4 + g
+    simd<float, 8> d;
+};
+XE_AI inline void load_kx(const int* p, KX& x) {
+    simd<int, 72> raw;
+    load_dwords<72>(p, raw);
+    unroll<4>([&](auto g) XE_AI {
+        x.v[g].template select<8, 1>(0) = raw.template select<8, 1>(9 * g + 1);
+        x.v[g].template select<8, 1>(8) = raw.template select<8, 1>(9 * (4 + g) + 1);
+    });
+    simd<sycl::half, 8> h = raw.template bit_cast_view<sycl::half>().template select<8, 18>(0);
+    x.d = h;
+}
+// dwords of four sums each, [g][n][half], to lane order [n][g][half]
+XE_AI inline simd<int, 16> k2_lanes(simd<int, 64> r) {
+    simd<int, 32> a = r.select<32, 2>(0) + r.select<32, 2>(1);
+    simd<int, 16> b = a.select<16, 2>(0) + a.select<16, 2>(1), o;
+    auto s = b.bit_cast_view<int64_t>();
+    auto t = o.bit_cast_view<int64_t>();
+    t.select<4, 1>(0) = s.select<4, 2>(0);
+    t.select<4, 1>(4) = s.select<4, 2>(1);
+    return o;
+}
+template <int TY> struct KFmt;
+template <> struct KFmt<10> {   // scales[16], qs[64], d, dmin
+    static constexpr int BYTES = 84;
+    struct X { KX x; simd<float, 16> d; simd<int, 16> sum; };
+    static XE_AI void prepare(const int* p, X& o) {
+        load_kx(p, o.x);
+        o.d = o.x.d.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+        simd<int, 64> r;
+        unroll<4>([&](auto g) XE_AI { r.template select<16, 1>(16 * g) = es::dp4a<int>(simd<int, 16>(0), simd<int, 16>(0x01010101), o.x.v[g]); });
+        o.sum = k2_lanes(r);
+    }
+    template <int AT, int N> static XE_AI simd<float, 16> add(simd<uint8_t, N>& w, const X& x, simd<float, 16> acc) {
+        simd<uint8_t, 16> sc = w.template select<16, 1>(AT);
+        simd<uint8_t, 64> qb = w.template select<64, 1>(AT + 16);
+        simd<uint32_t, 16> q = qb.template bit_cast_view<uint32_t>();
+        simd<sycl::half, 2> dm = w.template select<4, 1>(AT + 80).template bit_cast_view<sycl::half>();
+        simd<float, 2> df = dm;
+        simd<int, 64> r;
+        unroll<4>([&](auto g) XE_AI {
+            simd<int, 16> v = (q >> (2 * g)) & 0x03030303u;
+            r.template select<16, 1>(16 * g) = es::dp4a<int>(simd<int, 16>(0), v, x.x.v[g]);
+        });
+        simd<int, 16> sd = k2_lanes(r), s32 = sc;
+        simd<float, 16> f = simd<int, 16>(sd * (s32 & 15)), m = simd<int, 16>(x.sum * (s32 >> 4));
+        const float d = df[0], dmin = df[1];
+        simd<float, 16> t = fmadd(simd<float, 16>(d), f, simd<float, 16>(m * -dmin));   // rounded as mmvq.cpp's is
+        return fmadd(x.d, t, acc);
+    }
+};
+// Q3_K and Q6_K: four groups a lane, the sum of xd * (codes . x * scale) over them, then times the block's scale
+struct KFmtG {
+    struct X { KX x; simd<float, 16> d[4]; };
+    static XE_AI void prepare(const int* p, X& o) {
+        load_kx(p, o.x);
+        unroll<4>([&](auto g) XE_AI { o.d[g] = o.x.d.template replicate_vs_w_hs<2, 4, 8, 0>(g); });
+    }
+    template <int G> static XE_AI simd<float, 16> group(simd<int, 16> c, simd<int, 16>& sc, const X& x) {
+        simd<int, 4> s4;
+        s4.select<2, 1>(0) = sc.select<2, 1>(2 * G);
+        s4.select<2, 1>(2) = sc.select<2, 1>(8 + 2 * G);
+        return simd<int, 16>(es::dp4a<int>(simd<int, 16>(0), c, x.x.v[G]) * s4.replicate_vs_w_hs<4, 1, 4, 0>(0));
+    }
+    // rounded in the order that the compiler gave g_dot() of mmvq.cpp: group 1's product, group 0 fused to it, 2, 3
+    static XE_AI simd<float, 16> finish(const simd<float, 16> (&f)[4], const X& x, float d, simd<float, 16> acc) {
+        simd<float, 16> s = x.d[1] * f[1];
+        s = fmadd(x.d[0], f[0], s);
+        s = fmadd(x.d[2], f[2], s);
+        s = fmadd(x.d[3], f[3], s);
+        return fmadd(simd<float, 16>(d), s, acc);
+    }
+    static XE_AI simd<int, 16> minus(simd<uint32_t, 16> v, uint32_t k) { return ((v | 0x80808080u) - k) ^ 0x80808080u; }
+};
+template <> struct KFmt<11> : KFmtG {   // hmask[32], qs[64], scales[12], d
+    static constexpr int BYTES = 110;
+    template <int AT, int N> static XE_AI simd<float, 16> add(simd<uint8_t, N>& w, const X& x, simd<float, 16> acc) {
+        simd<uint8_t, 32> hb = w.template select<32, 1>(AT);
+        simd<uint8_t, 64> qb = w.template select<64, 1>(AT + 32);
+        simd<uint32_t, 16> q = qb.template bit_cast_view<uint32_t>(), h;
+        simd<uint32_t, 8> h8 = hb.template bit_cast_view<uint32_t>();
+        h.template select<8, 1>(0) = h8;
+        h.template select<8, 1>(8) = h8 >> 4;
+        simd<int, 8> lo = w.template select<8, 1>(AT + 96);
+        simd<int, 4> hi = w.template select<4, 1>(AT + 104);
+        simd<int, 16> sc;
+        sc.template select<8, 1>(0) = lo & 15;
+        sc.template select<8, 1>(8) = lo >> 4;
+        unroll<4>([&](auto k) XE_AI { sc.template select<4, 1>(4 * k) |= ((hi >> (2 * k)) & 3) << 4; });
+        sc -= 32;
+        simd<float, 16> f[4];
+        unroll<4>([&](auto g) XE_AI {
+            simd<uint32_t, 16> v = ((q >> (2 * g)) & 0x03030303u) | (((h >> int(g)) & 0x01010101u) << 2);
+            f[g] = group<decltype(g)::value>(minus(v, 0x04040404u), sc, x);
+        });
+        simd<sycl::half, 1> dh = w.template select<2, 1>(AT + 108).template bit_cast_view<sycl::half>();
+        simd<float, 1> d = dh;
+        return finish(f, x, d[0], acc);
+    }
+};
+template <> struct KFmt<14> : KFmtG {   // ql[128], qh[64], scales[16], d
+    static constexpr int BYTES = 210;
+    template <int AT, int N> static XE_AI simd<float, 16> add(simd<uint8_t, N>& w, const X& x, simd<float, 16> acc) {
+        simd<uint8_t, 64> a = w.template select<64, 1>(AT), b = w.template select<64, 1>(AT + 64), c = w.template select<64, 1>(AT + 128);
+        simd<uint32_t, 16> l[2], h = c.template bit_cast_view<uint32_t>();
+        l[0].template select<8, 1>(0) = a.template bit_cast_view<uint32_t>().template select<8, 1>(0);
+        l[0].template select<8, 1>(8) = b.template bit_cast_view<uint32_t>().template select<8, 1>(0);
+        l[1].template select<8, 1>(0) = a.template bit_cast_view<uint32_t>().template select<8, 1>(8);
+        l[1].template select<8, 1>(8) = b.template bit_cast_view<uint32_t>().template select<8, 1>(8);
+        simd<uint8_t, 16> s8 = w.template select<16, 1>(AT + 192);
+        simd<int, 16> sc = s8.template bit_cast_view<int8_t>();
+        simd<float, 16> f[4];
+        unroll<4>([&](auto g) XE_AI {
+            constexpr int G = decltype(g)::value;
+            simd<uint32_t, 16> v = ((l[G & 1] >> (4 * (G >> 1))) & 0x0F0F0F0Fu) | (((h >> (2 * G)) & 0x03030303u) << 4);
+            f[G] = group<G>(minus(v, 0x20202020u), sc, x);
+        });
+        simd<sycl::half, 1> dh = w.template select<2, 1>(AT + 208).template bit_cast_view<sycl::half>();
+        simd<float, 1> d = dh;
+        return finish(f, x, d[0], acc);
+    }
+};
+template <int TY, int PB, int ROWS> struct KKernel {
+    using F = KFmt<TY>;
+    static constexpr int PIECE = PB * F::BYTES, STEP = PB % 2 ? 2 : 1;
+    KProduct p;
+    int nb, threads;   // blocks a row, threads a matrix
+    template <int ODD> XE_AI void piece(int b0, const uint8_t* w, const int* xp, simd<float, 16> (&a0)[ROWS], simd<float, 16> (&a1)[ROWS]) const {
+        typename F::X x[PB];
+        unroll<PB>([&](auto i) XE_AI { F::prepare(xp + (b0 + i) * 72, x[i]); });
+        unroll<ROWS>([&](auto r) XE_AI {
+            simd<int, PIECE / 4> raw;
+            load_dwords<PIECE / 4, F::BYTES * PB % 8 ? 64 : 128>(reinterpret_cast<const int*>(w + size_t(r) * nb * F::BYTES + size_t(b0) * F::BYTES), raw);
+            simd<uint8_t, PIECE> wb = raw.template bit_cast_view<uint8_t>();
+            unroll<PB>([&](auto i) XE_AI {
+                constexpr int I = decltype(i)::value;
+                if constexpr ((I + ODD) % 2 == 0) a0[r] = F::template add<I * F::BYTES>(wb, x[I], a0[r]);
+                else a1[r] = F::template add<I * F::BYTES>(wb, x[I], a1[r]);
+            });
+        });
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_FUNCTION {
+        const int j = int(it.get_group(0)), t = int(it.get_global_id(1));
+        if (t >= threads) return;
+        const uint8_t* w = static_cast<const uint8_t*>(p.w);
+        if (p.table) w = static_cast<const uint8_t*>(p.table[p.ids[j]]) + p.offset;
+        w += size_t(t) * ROWS * nb * F::BYTES;
+        const int* xp = reinterpret_cast<const int*>(static_cast<const uint8_t*>(p.x) + size_t(j / p.x_every) * p.x_stride);
+        simd<float, 16> a0[ROWS], a1[ROWS];
+        unroll<ROWS>([&](auto r) XE_AI { a0[r] = 0.0f, a1[r] = 0.0f; });
+        for (int b = 0; b < nb; b += STEP * PB) {
+            piece<0>(b, w, xp, a0, a1);
+            if constexpr (STEP == 2) piece<1>(b + PB, w, xp, a0, a1);
+        }
+        simd<float, ROWS> out;
+        unroll<ROWS>([&](auto r) XE_AI { out[r] = tree_sum(a0[r], a1[r]); });
+        es::block_store<float, ROWS>(p.y + size_t(j) * p.y_stride + t * ROWS, out);
+    }
+};
+template <int TY, int PB, int ROWS> void k_launch(sycl::queue& q, const KProduct& p, int n_in, int n_out) {
+    const int threads = n_out / ROWS;
+    q.parallel_for(sycl::nd_range<2>({size_t(p.count), size_t(threads + WG - 1) / WG * WG}, {1, WG}),
+                   [k = KKernel<TY, PB, ROWS>{p, n_in / 256, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+
 bool card_ok(sycl::queue& q) {
     return on() && poly::xe::detect_intel_gen(q.get_device()) == poly::xe_caps::IntelGpuGen::Battlemage;
 }
@@ -350,6 +521,23 @@ bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, flo
     const sycl::nd_range<2> r({size_t(count), size_t(a.threads + WG - 1) / WG * WG}, {1, WG});
     if (n_in == 768) q.parallel_for(r, [k = MxKernel<24, 24, 8>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
     else q.parallel_for(r, [k = MxKernel<128, 32, 4>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
+bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out) {
+    if (n_in % 256 || n_out < 1 || n_out % 4 || p.count < 1 || !card_ok(q)) return false;
+    if (!aligned(p.w, 8) || !aligned(p.x, 4) || !aligned(p.y, 4) || p.offset % 8) return false;   // a table's matrices: 8 at least
+    // Rows a thread, on an Arc Pro B70: few enough that the threads fill the card, more once they do.  Q2_K 2560 x 512:
+    // 3.1 us with 1 row, 5.2 with 4; 2560 x 3072: 8.0, 7.0, 7.6 with 1, 2, 4; Q3_K 6144 x 2560: 18.3, 15.5, 20.1.
+    const int rows = n_out * p.count;
+    if (ty == 10 && n_in == 2560) {
+        if (rows <= 1024) k_launch<10, 5, 1>(q, p, n_in, n_out);
+        else if (rows <= 4096) k_launch<10, 5, 2>(q, p, n_in, n_out);
+        else k_launch<10, 5, 4>(q, p, n_in, n_out);
+    } else if (ty == 11 && n_in == 6144) k_launch<11, 4, 2>(q, p, n_in, n_out);
+    else if (ty == 11 && n_in == 512) k_launch<11, 2, 4>(q, p, n_in, n_out);
+    else if (ty == 14 && n_in == 2560) k_launch<14, 2, 4>(q, p, n_in, n_out);
+    else return false;
     return true;
 }
 
