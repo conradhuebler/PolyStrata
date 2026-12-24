@@ -1130,9 +1130,9 @@ bool native_mmvq_slots_wide() { return false; }
 // it alone (the same blocks, lanes and order whatever rows a sub-group takes), so the same bits.  One launch leaves the
 // card one tail for the five, not five: on an Arc B390, a layer of Inkling 2 Mini's five (2304 inputs; 3072, 1024, 1024,
 // 384 and 3072 rows) 217 -> 196 us in Q8_0, 181 -> 154 in Q6_K, 131 -> 107 in Q4_K.  The formats without a table in
-// local memory, up to the five (the sink's and the taps' products, where they would join, go through lin() in a window).
+// local memory, up to six (the sink's and the taps' products, where they would join, go through lin() in a window).
 namespace {
-constexpr int kManyMost = 5;
+constexpr int kManyMost = 6;   // NemoChonk's recurrent layers: Q, K, V, the gate, alpha and beta
 bool many_type(int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14; }
 bool many_fit(const int* types, bool one_type, const NativeMmvqMany& m, int n_in) {
     if (m.count < 1 || m.count > kManyMost || n_in <= 1024 || n_in % 256 != 0) return false;
