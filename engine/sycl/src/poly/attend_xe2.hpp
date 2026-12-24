@@ -1,0 +1,19 @@
+// engine/sycl/src/poly/attend_xe2.hpp - a decoded token's attention on Battlemage in ESIMD (attend_xe2.cpp).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+namespace strata::poly::xe2 {
+
+/// STRATA_SYCL_XE2_ATTN=0 turns the kernel off; a test may switch it.
+bool& attend_on();
+
+/// attend() (kernels.hpp) for heads of 128 values over an fp16 cache; `cap` floats of `score` hold the partial results.
+/// False: not this shape, card or room.
+bool attend128(sycl::queue& q, const float* query, const uint16_t* kc, const uint16_t* vc, long long pos, int rows,
+               float* score, size_t cap, float* out, int n_head, int kv_heads, float scale, int window, int ring,
+               bool whole, const long long* at, long long keys);
+
+}  // namespace strata::poly::xe2

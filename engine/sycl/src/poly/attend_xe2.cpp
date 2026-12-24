@@ -1,0 +1,290 @@
+// engine/sycl/src/poly/attend_xe2.cpp - a decoded token's attention on Battlemage, in ESIMD.
+//
+// attend_kernel() (basic.cpp) walks a head's keys four at a time in eight threads, and each step waits for its keys,
+// then for its values: 39 us for 48 heads and 400 keys on an Arc Pro B70, which reads them in 2.  Here a thread takes
+// 64 keys and up to four heads of one KV group: it asks for all their keys and values at once, forms the 64 scores,
+// then adds up the values.  A second launch merges a head's runs.  The runs lie at fixed places (run r of the cache is
+// keys r * span .. (r + 1) * span - 1), and one without keys adds nothing, so a row has the same bits alone, among a
+// window's guesses and with a recording's room.  They are not attend_kernel()'s bits: the sums go in another order.
+#include "attend_xe2.hpp"
+
+#include "xe.hpp"
+
+#include <sycl/ext/intel/esimd.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <utility>
+
+namespace strata::poly::xe2 {
+namespace {
+namespace es = sycl::ext::intel::esimd;
+using es::simd;
+using sycl::half;
+#define XE_AI __attribute__((always_inline))
+constexpr int DIM = 128, WG = 16, CHUNK = 32, TILE = 4, MAX_RUNS = 256;
+
+template <class F, int... I> XE_AI inline void unroll_(F&& f, std::integer_sequence<int, I...>) {
+    (f(std::integral_constant<int, I>{}), ...);
+}
+template <int N, class F> XE_AI inline void unroll(F&& f) { unroll_(f, std::make_integer_sequence<int, N>{}); }
+
+template <int N> XE_AI inline void fetch(const void* p) {   // N dwords into the caches
+    es::prefetch<int, N>(static_cast<const int*>(p),
+                         es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
+}
+XE_AI inline float sum16(simd<float, 16> v) {
+    simd<float, 8> v8 = v.select<8, 1>(0) + v.select<8, 1>(8);
+    simd<float, 4> v4 = v8.select<4, 1>(0) + v8.select<4, 1>(4);
+    simd<float, 2> v2 = v4.select<2, 1>(0) + v4.select<2, 1>(2);
+    return float(v2[0]) + float(v2[1]);
+}
+// the sums of TILE rows of 16, halves added as sum16() adds them
+XE_AI inline simd<float, TILE> sums(simd<float, 16 * TILE> v) {
+    simd<float, 8 * TILE> a = v.replicate_vs_w_hs<TILE, 16, 8, 1>(0) + v.replicate_vs_w_hs<TILE, 16, 8, 1>(8);
+    simd<float, 4 * TILE> b = a.replicate_vs_w_hs<TILE, 8, 4, 1>(0) + a.replicate_vs_w_hs<TILE, 8, 4, 1>(4);
+    simd<float, 2 * TILE> c = b.replicate_vs_w_hs<TILE, 4, 2, 1>(0) + b.replicate_vs_w_hs<TILE, 4, 2, 1>(2);
+    return c.select<TILE, 2>(0) + c.select<TILE, 2>(1);
+}
+template <int N> XE_AI inline simd<float, N> fmadd(simd<float, N> a, simd<float, N> b, simd<float, N> c) {
+    return sycl::ext::intel::experimental::esimd::fma(a, b, c);
+}
+
+// The keys a run of a row that attends n keys: short runs keep a small attention quick, long ones the merging of a long
+// one.  A row's own keys choose, so its bits do not depend on the call around it.
+XE_AI inline int span_of(int n) {
+    if (n <= 1024) return CHUNK;
+    int span = 2 * CHUNK;
+    while ((n - 1) / span >= MAX_RUNS) span *= 2;
+    return span;
+}
+
+struct Args {
+    const float* q;
+    const half *kc, *vc;
+    const long long* at;
+    long long pos;
+    int first, rows, all, n_head, kv_heads, window, ring, splits;
+    float scale;
+    bool whole;
+    float *meta, *vals;   // a run's maximum and sum; its 128 values
+    float* out;
+};
+
+struct Row {   // the keys lo .. hi of row t; 32 bits: the card emulates 64-bit division and multiplication
+    int lo, hi, span;
+    XE_AI Row(const Args& a, int t) {
+        int base = int(a.pos);
+        if (a.at) base = int(simd<int64_t, 1>(es::block_load<int64_t, 1>(reinterpret_cast<const int64_t*>(a.at)))[0]);
+        const int p = base + a.first + t;
+        hi = a.whole ? base + a.all - 1 : p;
+        lo = a.window > 0 && p >= a.window ? p - a.window + 1 : 0;
+        span = span_of(hi - lo + 1);
+    }
+};
+
+template <int H> struct Runs {
+    Args a;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int id = int(it.get_global_id(0)), groups = a.n_head / H;
+        if (id >= a.rows * groups * a.splits) return;
+        const int run = id % a.splits, hg = id / a.splits % groups, t = id / a.splits / groups;
+        const int h0 = hg * H, g = h0 / (a.n_head / a.kv_heads);
+        const Row w(a, t);
+        const int b0 = (w.lo / w.span + run) * w.span, end = b0 + w.span - 1;
+        const int r0 = w.lo > b0 ? w.lo : b0, r1 = w.hi < end ? w.hi : end;
+        constexpr float ninf = -std::numeric_limits<float>::infinity();
+        simd<float, DIM> acc[H];
+        simd<float, H> m = ninf, l = 0.0f;
+        unroll<H>([&](auto h) XE_AI { acc[h] = 0.0f; });
+        if (r0 <= r1) {
+            simd<float, DIM> qv[H];
+            unroll<H>([&](auto h) XE_AI {
+                qv[h] = es::block_load<float, DIM>(a.q + (size_t(t) * a.n_head + h0 + h) * DIM, es::properties{es::alignment<8>});
+            });
+            const int row_b = a.kv_heads * DIM * 2, col_b = g * DIM * 2, slot0 = a.ring > 0 ? r0 % a.ring : r0;
+            const simd<int, TILE> iota(0, 1);
+            // the byte offsets of keys k .. k + TILE - 1; one past the run's ends reads its first
+            const auto places = [&](int k, es::simd_mask<TILE>& out_of) XE_AI {
+                simd<int, TILE> key = iota + k;
+                out_of = (key < r0) | (key > r1);
+                simd<int, TILE> slot = key + (slot0 - r0);
+                slot.merge(simd<int, TILE>(slot0), out_of);
+                if (a.ring > 0) slot.merge(slot - a.ring, slot >= a.ring);   // a run is no longer than the ring
+                return simd<int, TILE>(slot * row_b + col_b);
+            };
+            const auto *kb = reinterpret_cast<const char*>(a.kc), *vb = reinterpret_cast<const char*>(a.vc);
+            const auto load = [&](const char* from, const simd<int, TILE>& off, simd<half, DIM * TILE>& to) XE_AI {
+                unroll<TILE>([&](auto k) XE_AI {
+                    to.template select<DIM, 1>(DIM * k) = es::block_load<half, DIM>(reinterpret_cast<const half*>(from + unsigned(int(off[k]))), es::properties{es::alignment<8>});
+                });
+            };
+            for (int c0 = b0 + (r0 - b0) / CHUNK * CHUNK; c0 <= r1; c0 += CHUNK) {
+                es::simd_mask<TILE> none;
+                const int kf = c0 > r0 ? c0 : c0 + (r0 - c0) / TILE * TILE, kl = c0 + CHUNK - 1 < r1 ? c0 + CHUNK - 1 : r1;
+                for (int k0 = kf; k0 <= kl; k0 += TILE) {
+                    const simd<int, TILE> off = places(k0, none);
+                    unroll<TILE>([&](auto k) XE_AI {
+                        fetch<64>(kb + unsigned(int(off[k])));
+                        fetch<64>(vb + unsigned(int(off[k])));
+                    });
+                }
+                simd<float, H * CHUNK> s = ninf;
+                for (int k0 = kf; k0 <= kl; k0 += TILE) {
+                    simd<half, DIM * TILE> kh;
+                    load(kb, places(k0, none), kh);
+                    // the products of all keys and heads side by side: a sum's next addition need not wait for its last
+                    simd<float, 16 * TILE> d[H];
+                    unroll<DIM / 16>([&](auto j) XE_AI {
+                        constexpr int o = 16 * decltype(j)::value;
+                        unroll<TILE>([&](auto k) XE_AI {
+                            constexpr int kk = decltype(k)::value;
+                            simd<float, 16> kf16 = kh.template select<16, 1>(DIM * kk + o);
+                            unroll<H>([&](auto h) XE_AI {
+                                simd<float, 16> qf = qv[h].template select<16, 1>(o);
+                                if constexpr (o == 0) d[h].template select<16, 1>(16 * kk) = qf * kf16;
+                                else d[h].template select<16, 1>(16 * kk) = fmadd<16>(qf, kf16, simd<float, 16>(d[h].template select<16, 1>(16 * kk)));
+                            });
+                        });
+                    });
+                    unroll<H>([&](auto h) XE_AI {
+                        simd<float, TILE> v = sums(d[h]) * a.scale;
+                        v.merge(simd<float, TILE>(ninf), none);
+                        s.template select<TILE, 1>(h * CHUNK + (k0 - c0)) = v;
+                    });
+                }
+                unroll<H>([&](auto h) XE_AI {
+                    simd<float, CHUNK> sh = s.template select<CHUNK, 1>(h * CHUNK);
+                    const float old = m[h], top = es::hmax<float>(sh), mn = top > old ? top : old;
+                    const float f = old == mn ? 1.0f : float(simd<float, 1>(es::exp(simd<float, 1>(old - mn)))[0]);
+                    simd<float, CHUNK> e = es::exp(simd<float, CHUNK>(sh - mn));
+                    s.template select<CHUNK, 1>(h * CHUNK) = e;
+                    simd<float, 16> e16 = e.template select<16, 1>(0) + e.template select<16, 1>(16);
+                    l[h] = float(l[h]) * f + sum16(e16);
+                    m[h] = mn;
+                    acc[h] *= f;
+                });
+                for (int k0 = kf; k0 <= kl; k0 += TILE) {
+                    simd<half, DIM * TILE> vh;
+                    load(vb, places(k0, none), vh);
+                    simd<float, TILE> e[H];
+                    unroll<H>([&](auto h) XE_AI { e[h] = s.template select<TILE, 1>(h * CHUNK + (k0 - c0)); });
+                    unroll<TILE>([&](auto k) XE_AI {
+                        constexpr int kk = decltype(k)::value;
+                        simd<float, DIM> vf = vh.template select<DIM, 1>(DIM * kk);
+                        unroll<H>([&](auto h) XE_AI { acc[h] = fmadd<DIM>(vf, simd<float, DIM>(e[h].template replicate_w<DIM, 1>(kk)), acc[h]); });
+                    });
+                }
+            }
+        }
+        unroll<H>([&](auto h) XE_AI {
+            const size_t at = (size_t(t) * a.n_head + h0 + h) * a.splits + run;
+            simd<float, 2> ml;
+            ml[0] = m[h], ml[1] = l[h];
+            es::block_store<float, 2>(a.meta + 2 * at, ml, es::properties{es::alignment<4>});
+            es::block_store<float, DIM>(a.vals + DIM * at, acc[h], es::properties{es::alignment<8>});
+        });
+    }
+};
+
+// a head's runs merged, 64 values a thread
+struct Join {
+    static constexpr int N = 64, R = 8;
+    Args a;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int id = int(it.get_global_id(0));
+        if (id >= a.rows * a.n_head * (DIM / N)) return;
+        const int th = id / (DIM / N), part = id % (DIM / N) * N;
+        const float* meta = a.meta + size_t(2) * th * a.splits;
+        const float* vals = a.vals + size_t(DIM) * th * a.splits + part;
+        constexpr float ninf = -std::numeric_limits<float>::infinity();
+        const Row w(a, th / a.n_head);
+        const int runs = w.hi / w.span - w.lo / w.span + 1, used = runs < a.splits ? runs : a.splits;
+        const simd<int, R> iota(0, 1);
+        const auto metas = [&](int r, simd<float, R>& m, simd<float, R>& l) XE_AI {   // runs r .. r + R - 1
+            simd<float, 2 * R> v = es::block_load<float, 2 * R>(meta + 2 * r, es::properties{es::alignment<4>});
+            m = v.template select<R, 2>(0), l = v.template select<R, 2>(1);
+            es::simd_mask<R> past = iota + r >= used;
+            m.merge(simd<float, R>(ninf), past), l.merge(simd<float, R>(0.0f), past);
+        };
+        simd<float, R> m, l;
+        float mx = ninf;
+        for (int r = 0; r < used; r += R) {
+            unroll<R>([&](auto u) XE_AI { if (r + int(u) < used) fetch<64>(vals + size_t(r + int(u)) * DIM); });
+            metas(r, m, l);
+            const float top = es::hmax<float>(m);
+            mx = top > mx ? top : mx;
+        }
+        simd<float, N> acc = 0.0f;
+        float sum = 0.0f;
+        for (int r = 0; r < used; r += R) {
+            metas(r, m, l);
+            simd<float, R> e = es::exp(simd<float, R>(m - mx));
+            l *= e;
+            simd<float, N * R> v;
+            unroll<R>([&](auto u) XE_AI {
+                v.template select<N, 1>(N * u) = es::block_load<float, N>(vals + size_t(r + int(u) < used ? r + int(u) : r) * DIM, es::properties{es::alignment<4>});
+            });
+            unroll<R>([&](auto u) XE_AI {
+                sum += float(l[int(u)]);
+                acc = fmadd<N>(v.template select<N, 1>(N * u), simd<float, N>(e.template replicate_w<N, 1>(decltype(u)::value)), acc);
+            });
+        }
+        es::block_store<float, N>(a.out + size_t(th) * DIM + part, simd<float, N>(acc / sum), es::properties{es::alignment<4>});
+    }
+};
+
+template <int H> void launch(sycl::queue& q, const Args& a) {
+    const auto range = [](size_t n) { return sycl::nd_range<1>((n + WG - 1) / WG * WG, WG); };
+
+    q.parallel_for(range(size_t(a.rows) * (a.n_head / H) * a.splits), [k = Runs<H>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    q.parallel_for(range(size_t(a.rows) * a.n_head * (DIM / Join::N)), [k = Join{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+bool aligned(const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; }
+}  // namespace
+
+bool& attend_on() {
+    static bool v = [] {
+        const char* e = std::getenv("STRATA_SYCL_XE2_ATTN");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+bool attend128(sycl::queue& q, const float* query, const uint16_t* kc, const uint16_t* vc, long long pos, int rows,
+               float* score, size_t cap, float* out, int n_head, int kv_heads, float scale, int window, int ring,
+               bool whole, const long long* at, long long keys) {
+    if (!attend_on() || !score || rows < 1 || keys < 1 || n_head % kv_heads) return false;
+    const int per = n_head / kv_heads;
+    if (!aligned(query, 8) || !aligned(kc, 8) || !aligned(vc, 8) || !aligned(score, 8) || !aligned(out, 4)) return false;
+    if (xe::detect_intel_gen(q.get_device()) != xe_caps::IntelGpuGen::Battlemage) return false;
+    if (keys > (1 << 30) || pos > (1 << 30)) return false;
+    Args a{};
+    // the most runs a row of up to n keys has; one more where a window may begin inside a run
+    const int n = int(window > 0 ? std::min<long long>(window, keys) : keys), slide = window > 0 && (at || pos + rows > window);
+    if (ring > 0 && ring < span_of(n)) return false;
+    a.splits = 0;
+    for (int m = std::min(n, 1024);; m = std::min<long long>(n, 2LL * m)) {
+        a.splits = std::max(a.splits, (m + span_of(m) - 1) / span_of(m) + slide);
+        if (m == n) break;
+    }
+    const size_t row = size_t(n_head) * a.splits * (DIM + 2);
+    if (cap < row + 32) return false;
+    const int piece = int(std::min<size_t>(size_t(rows), (cap - 32) / row));
+    a.kc = reinterpret_cast<const half*>(kc), a.vc = reinterpret_cast<const half*>(vc);
+    a.at = at, a.pos = pos, a.all = rows, a.n_head = n_head, a.kv_heads = kv_heads;
+    a.window = window, a.ring = ring, a.scale = scale, a.whole = whole;
+    for (int first = 0; first < rows; first += piece) {
+        a.first = first, a.rows = std::min(piece, rows - first);
+        a.q = query + size_t(first) * n_head * DIM, a.out = out + size_t(first) * n_head * DIM;
+        a.vals = score, a.meta = score + size_t(a.rows) * n_head * a.splits * DIM;
+        if (per % 3 == 0) launch<3>(q, a);
+        else if (per % 4 == 0) launch<4>(q, a);
+        else if (per % 2 == 0) launch<2>(q, a);
+        else launch<1>(q, a);
+    }
+    return true;
+}
+
+}  // namespace strata::poly::xe2

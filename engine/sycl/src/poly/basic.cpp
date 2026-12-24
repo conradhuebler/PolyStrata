@@ -3,6 +3,7 @@
 // or Q8_0 cache, activations, copies), on SYCL.  Each is a translation of src/poly/kernels.cu's kernel of the same
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
+#include "attend_xe2.hpp"
 #include "dev.hpp"
 #include "xe.hpp"
 #include "q4_split_view.hpp"
@@ -1464,6 +1465,10 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const long long keys = at ? room : (long long) pos + rows;
     const size_t cap = score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0;
     const long long p = (long long) pos;
+    if (dim == 128 && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
+        xe2::attend128(strata::sycl_dev::q(stream).q, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
+                       ring, whole, at, keys))
+        return;
     const auto span_of = [&](long long base, long long most) {
         long long sp = base;
         while ((keys + sp - 1) / sp > most) sp *= 2;
@@ -1505,7 +1510,9 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         if (window <= 0) return (int) ((keys + sp - 1) / sp);
         // with a sliding window: a row's keys are at most window + the rows before it, past its first key's block
         const long long lo0 = !at && p >= window ? p - window + 1 : 0;
-        const long long most = (keys + sp - 1) / sp - lo0 / sp;
+        // a recorded launch does not know where in a block its window will begin: `window` keys and the rows after them may
+        // touch one block more than they fill, and the newest keys are in it
+        const long long most = at ? (keys + sp - 2) / sp + 1 : (keys + sp - 1) / sp - lo0 / sp;
         return (int) std::max<long long>(1, std::min<long long>(most, (window + dec_from - 1 + sp - 1) / sp + 1));
     };
     int sp = runs_of(span);
