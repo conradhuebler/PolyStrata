@@ -34947,7 +34947,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1448,
+     "line": 1477,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34982,7 +34982,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 873,
+     "line": 902,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35015,7 +35015,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 977,
+     "line": 1006,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35048,7 +35048,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 860,
+     "line": 889,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35081,13 +35081,13 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1251,
+     "line": 1280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1332,
+     "line": 1361,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35155,7 +35155,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 473,
+     "line": 488,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35190,7 +35190,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 762,
+     "line": 778,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35223,7 +35223,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1857,
+     "line": 1898,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35256,7 +35256,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 605,
+     "line": 621,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35289,7 +35289,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 511,
+     "line": 526,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35324,7 +35324,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 507,
+     "line": 522,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35359,7 +35359,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 509,
+     "line": 524,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67101,11 +67101,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "a16b2ae408",
+   "first_date": "2026-12-24",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "a16b2ae408",
+   "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Kolibri 1: =0 launches a decoded token's norms, stores, activations and experts' sum one by one (the same bits)",
@@ -67488,7 +67488,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 885,
+     "line": 914,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67510,6 +67510,39 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "NemoChonk on SYCL: =0 launches a decoded token's convolution and norms, recurrence and gate, router and latent rounding one by one (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_NEMO_PREROUTE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, NemoChonk: =0 launches a prompt batch's router and latent input after the mixer instead of ahead of it (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },
