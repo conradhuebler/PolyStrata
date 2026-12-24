@@ -1,5 +1,6 @@
 // engine/sycl/poly_tests/nemochonk_test.cpp - Mistral 5 Nano's kernels (src/poly/nemochonk_kernels.cpp) against plain
 // host loops on random inputs of the model's shapes.  Exit 0: every check passed.
+#include "../src/poly/mmvq_xe2.hpp"
 #include "poly/mmq.hpp"
 #include "poly/nemochonk_kernels.hpp"
 #include "strata/gpu/runtime.hpp"
@@ -393,6 +394,56 @@ void experts() {
     nc::sqrelu_q8_1(dz.p, zq.p, int(z.size()), 16.0f, nullptr);
     near("sqrelu_q8_1", un81(zq.host()), sr, 1e-2);
 }
+
+// Battlemage's ESIMD products (mmvq_xe2.cpp) give the bits of mmvq.cpp's: random codes, scales and inputs
+void xe2_bits() {
+    using namespace strata::kernels;
+    if (!xe2::on()) return;
+    const auto run = [&](const char* what, size_t n, auto&& go) {
+        Dv<float> a(n), b(n);
+        go(a.p);
+        xe2::on() = false;
+        go(b.p);
+        xe2::on() = true;
+        const auto x = a.host(), y = b.host();
+        size_t diff = 0;
+        for (size_t i = 0; i < n; ++i) diff += std::memcmp(&x[i], &y[i], 4) != 0;
+        if (diff) std::printf("  %zu of %zu sums differ, first %g / %g\n", diff, n, x[0], y[0]);
+        same(what, diff == 0);
+    };
+    {
+        const int n_out[6] = {3072, 9216, 4608, 1536, 24, 72};
+        int total = 0;
+        for (int o : n_out) total += o;
+        Dv<B80> w(q80(rnd(size_t(total) * 3072, 0.02f)));
+        Dv<float> x(rnd(3072));
+        Dv<uint8_t> xq(3072 / 32 * 36);
+        native_quantize_q8_1(x.p, xq.p, 3072, 1, nullptr);
+        run("ESIMD Q8_0, six matrices", total, [&](float* y) {
+            NativeMmvqMany m{};
+            m.count = 6;
+            for (int i = 0, at = 0; i < 6; at += n_out[i++])
+                m.w[i] = w.p + size_t(at) * 96, m.x_q8_1[i] = xq.p, m.y[i] = y + at, m.n_out[i] = n_out[i];
+            native_mmvq_many(8, m, 3072, nullptr);
+        });
+        run("ESIMD Q8_0, one matrix", total, [&](float* y) { native_mmvq(8, w.p, xq.p, y, 3072, total, 1, nullptr); });
+    }
+    for (const auto& [in, out] : std::vector<std::pair<int, int>>{{768, 4096}, {4096, 768}}) {
+        const int n = 10;
+        std::vector<uint8_t> code(size_t(n) * in * out / 32 * 17);
+        for (size_t i = 0; i < code.size(); ++i) code[i] = i % 17 ? uint8_t(rng()) : uint8_t(118 + rng() % 8);
+        code[0] = 0, code[17] = 1;   // the smallest scales
+        Dv<uint8_t> w(code), xq(size_t(n) * in / 32 * 36);
+        Dv<float> x(rnd(size_t(n) * in));
+        native_quantize_q8_1(x.p, xq.p, in, n, nullptr);
+        run(in == 768 ? "ESIMD MXFP4, experts' up" : "ESIMD MXFP4, experts' down", size_t(n) * out, [&](float* y) {
+            MmvqSlots m{};
+            for (int i = 0; i < n; ++i)
+                m.w[i] = w.p + size_t(i) * in * out / 32 * 17, m.x[i] = xq.p + size_t(i) * in / 32 * 36, m.y[i] = y + size_t(i) * out;
+            native_mmvq_slots(39, m, n, in, out, nullptr);
+        });
+    }
+}
 }  // namespace
 
 int main() {
@@ -402,6 +453,7 @@ int main() {
     decode_moe();
     attention();
     experts();
+    xe2_bits();
     std::printf("nemochonk_test: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

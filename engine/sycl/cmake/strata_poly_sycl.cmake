@@ -54,7 +54,7 @@ target_compile_options(strata_poly_sycl_gpu PRIVATE ${_poly_sycl_flags})
 target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 
 # the kernels strata-poly calls
-set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
+set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp ${_poly_dir}/src/poly/mmvq_xe2.cpp
                   ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
                   ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
@@ -75,7 +75,8 @@ set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/p
                             ${_poly_dir}/src/poly/qwen4.cpp ${_poly_dir}/src/poly/qwen4_qsa.cpp
                             ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                             ${_poly_dir}/src/poly/draft_head_q4.cpp ${_poly_dir}/src/poly/draft_head_screen.cpp
-                            ${_poly_dir}/src/poly/nemochonk_kernels.cpp PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
+                            ${_poly_dir}/src/poly/nemochonk_kernels.cpp ${_poly_dir}/src/poly/mmvq_xe2.cpp
+                            PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)

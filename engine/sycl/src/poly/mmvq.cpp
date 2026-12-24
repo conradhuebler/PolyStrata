@@ -4,6 +4,7 @@
 // warp_sum().  The integer formula of each format is llama.cpp's (ggml-cuda/vecdotq.cuh at the pinned commit), the
 // order of the float sums is not CUDA's: a row is not the CUDA build's to the last bit.
 #include "dev.hpp"
+#include "mmvq_xe2.hpp"
 
 #define GGML_COMMON_DECL_SYCL
 #define GGML_COMMON_IMPL_SYCL
@@ -1100,6 +1101,8 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                  void* stream) {
     check(ggml_type, n_in, n_out);
+    if (ncols == 1 && ggml_type == 8 && xe2::q8_many(q(stream).q, &weights, &x_q8_1, &y, &n_out, 1, n_in)) return;
+    if (ncols == 1 && ggml_type == 39 && xe2::mxfp4_slots(q(stream).q, &weights, &x_q8_1, &y, 1, n_in, n_out)) return;
     const size_t col_blocks = size_t(n_in / 32);
     for (int j = 0; j < ncols; j += MAX_COLS) {
         const int nj = std::min(MAX_COLS, ncols - j);
@@ -1147,6 +1150,7 @@ bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_i
     if (!block_elems(ggml_type)) return false;
     check(ggml_type, n_in, n_out);
     if (count < 1 || count > kMmvqSlotsMax) throw std::invalid_argument("native_mmvq_slots shape");
+    if (ggml_type == 39 && xe2::mxfp4_slots(q(stream).q, slots.w, slots.x, slots.y, count, n_in, n_out)) return true;
     SlotMats m{};
     for (int i = 0; i < count; ++i) {
         m.w[i] = slots.w[i];
@@ -1232,6 +1236,7 @@ bool native_mmvq_many_fits(int ggml_type, const NativeMmvqMany& m, int n_in) {
 }
 void native_mmvq_many(int ggml_type, const NativeMmvqMany& m, int n_in, void* stream) {
     if (!native_mmvq_many_fits(ggml_type, m, n_in)) throw std::invalid_argument("native_mmvq_many shape");
+    if (ggml_type == 8 && xe2::q8_many(q(stream).q, m.w, m.x_q8_1, m.y, m.n_out, m.count, n_in)) return;
     many_launch(&ggml_type, true, m, n_in, stream);
 }
 bool native_mmvq_mixed_fits(const int* types, const NativeMmvqMany& m, int n_in) {
