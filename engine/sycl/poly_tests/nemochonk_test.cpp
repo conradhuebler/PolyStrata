@@ -214,6 +214,22 @@ void gdp() {
         for (int i = 0; i < D; ++i) y[size_t(r) * D + i] *= float((r < H ? 0.5 : 2.0) / std::sqrt(ss + 1e-6));
     }
     near("l2_norm_qk_decode", o.host(), y, 1e-5);
+    {   // both in one launch, and the recurrence with the gate: the bits of the launches they stand for
+        Dv<float> s1(st), o1(x.size());
+        nc::gdp_conv3_norm_decode(dx.p, dx.p + qc, dx.p + qc + kc, s1.p, dw.p, o1.p, H, R * H, D, vc, 1e-6f, 0.5f, 2.0f, nullptr);
+        same("gdp_conv3_norm_decode bits", o1.host() == o.host() && s1.host() == ds.host());
+        const int V2 = 64;
+        const auto q = rnd(H * D, 0.1f), k = rnd(R * H * D, 0.1f), v = rnd(R * H * V2), al = rnd(H), be = rnd(R * H), dt = rnd(H), gt = rnd(H * V2),
+                   nw = rnd(H * V2), s0 = rnd(size_t(H) * V2 * D);
+        auto a = rnd(H);
+        for (float& z : a) z = -std::fabs(z) * 0.1f;
+        Dv<float> dq(q), dk(k), dv(v), dal(al), dbe(be), ddt(dt), da(a), dg(gt), dn(nw), sa(s0), sb(s0), oa(H * V2), ya(H * V2), yb(H * V2);
+        Dv<uint8_t> qa(H * V2 / 32 * 36), qb(H * V2 / 32 * 36);
+        nc::gdp_recurrence(dq.p, dk.p, dv.p, dal.p, dbe.p, ddt.p, da.p, sa.p, oa.p, 1, H, D, V2, R, 0, nullptr);
+        nc::gdp_gate_norm_q8(oa.p, dg.p, dn.p, ya.p, qa.p, 1, H, V2, 1e-6f, nullptr);
+        same("gdp_recurrence_gate_q8 runs", nc::gdp_recurrence_gate_q8(dq.p, dk.p, dv.p, dal.p, dbe.p, ddt.p, da.p, sb.p, dg.p, dn.p, yb.p, qb.p, H, D, V2, R, 1e-6f, nullptr));
+        same("gdp_recurrence_gate_q8 bits", ya.host() == yb.host() && sa.host() == sb.host() && qa.host() == qb.host());
+    }
 }
 
 void decode_moe() {
@@ -266,6 +282,13 @@ void decode_moe() {
     near("decode_router_latent", g, want, 1e-2);
     near("decode_router_latent router", std::vector<float>(g.begin(), g.begin() + E), std::vector<float>(want.begin(), want.begin() + E), 1e-5);
     same("decode_router_latent host copy", std::memcmp(host, g.data(), g.size() * 4) == 0);
+    Dv<float> rl2(E + L);
+    Dv<uint8_t> la(L / 32 * 36), lb(L / 32 * 36);
+    strata::kernels::native_quantize_q8_1(rl.p + E, la.p, L, 1, nullptr);
+    nc::decode_router_latent(dg.p, dd.p, dx.p, xq.p, rl2.p, N, E, L, nullptr, nullptr, lb.p);
+    auto qa = la.host(), qb = lb.host();
+    for (size_t i = 0; i < qa.size(); i += 36) qa[i + 2] = qb[i + 2] = qa[i + 3] = qb[i + 3] = 0;   // the blocks' sums, added in another order
+    same("decode_router_latent rounded bits", rl2.host() == g && qa == qb);
     sycl::free(host, Q());
 }
 

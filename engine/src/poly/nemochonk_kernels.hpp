@@ -74,7 +74,23 @@ bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, i
 /// against the same pre-mixer shortcut (float and its Q8_1 image), the outputs contiguous as out[0..n_expert+latent).
 /// host_out (pinned, same layout): each output is also stored there by the kernel, so no copy follows the launch.
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
-                          float* out, int n_embd, int n_expert, int latent, void* stream, float* host_out = nullptr);
+                          float* out, int n_embd, int n_expert, int latent, void* stream, float* host_out = nullptr
+#if defined(STRATA_GPU_SYCL)
+                          , void* latent_xq = nullptr   // the latent rows' Q8_1 image too, native_quantize_q8_1()'s
+#endif
+                          );
+
+#if defined(STRATA_GPU_SYCL)
+/// One token's gdp_conv3_silu_decode() and l2_norm_qk_decode() in one launch: q, k and v one after the other at
+/// out, at state (3 values a channel) and at w (4).
+void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows, int k_rows, int width,
+                           int v_channels, float eps, float q_scale, float k_scale, void* stream);
+/// One token's gdp_recurrence() and gdp_gate_norm_q8() in one launch; false: not this shape, nothing launched.
+bool gdp_recurrence_gate_q8(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
+                            const float* beta, const float* dt_bias, const float* ssm_a, float* state, const float* gate,
+                            const float* ssm_norm, float* y, void* y_q8, int heads, int dim, int v_dim, int r, float eps,
+                            void* stream);
+#endif
 
 /// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.
 void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,

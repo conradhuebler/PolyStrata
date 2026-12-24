@@ -877,6 +877,18 @@ bool Nemochonk::dec_graphs() const {
 #endif
 }
 
+#if defined(STRATA_GPU_SYCL)
+// STRATA_SYCL_NEMO_FUSED=0: a decoded token's convolution and norms, recurrence and gate, router and latent rounding are
+// launches of their own again.
+static bool fused_dec() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_NEMO_FUSED");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+#endif
+
 // One token through a recurrent (GDP) layer.  Its launches up to the router's host work (the mixer, the shared expert,
 // the router and latent kernel with its pinned copy) are the same for every token: they are recorded once, a graph a
 // layer, and replayed with one call.  Then this thread routes and launches the experts, which depend on the router's
@@ -893,13 +905,20 @@ void Nemochonk::layer_head_dec(Layer& L, Block& B, int il) {
             nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_,
                                     n_embd_, n, rms_eps_, st_);
         if (moe) {
-            bool routed_latent = false, host_written = false;
+            bool routed_latent = false, host_written = false, latent_rounded = false;
             if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
                 B.latent_down.scale == 1.0f) {
                 host_written = router_host_write();
                 routed_latent = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
                                                                 dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
-                                                                host_written ? h_dec_log_ : nullptr);
+                                                                host_written ? h_dec_log_ : nullptr
+#if defined(STRATA_GPU_SYCL)
+                                                                , fused_dec() ? xq_lat_ : nullptr
+#endif
+                                                                );
+#if defined(STRATA_GPU_SYCL)
+                latent_rounded = routed_latent && fused_dec();
+#endif
             }
             if (!routed_latent) {
                 host_written = false;
@@ -922,7 +941,7 @@ void Nemochonk::layer_head_dec(Layer& L, Block& B, int il) {
                                                                                    : cudaEventRecordDefault),
                "moe ready");
 #endif
-            kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+            if (!latent_rounded) kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
         }
         gdp_layer(B, il, n);
         if (B.ffn == Ffn::kNone) {
@@ -1059,6 +1078,20 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         mark(8);
         return;
     }
+#if defined(STRATA_GPU_SYCL)
+    if (n == 1 && !snap_bits_ && fused_dec()) {
+        nemochonk::gdp_conv3_norm_decode(gdp_q_, gdp_k_, gdp_v_, B.conv_state, conv_w, qc, (int) h, (int) (r * h), (int) d,
+                                         (int) v_channels, 1e-6f, 1.0f / sqrtf((float) d), 1.0f, st_);
+        mark(6);
+        if (nemochonk::gdp_recurrence_gate_q8(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
+                                              gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, (int) h, (int) d, (int) v,
+                                              (int) r, rms_eps_, st_)) {
+            lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
+            mark(8);
+            return;
+        }
+    } else
+#endif
     if (n == 1 && !snap_bits_) {   // (a window's half can be one token that leaves its state: conv4_silu() stores it)
         nemochonk::gdp_conv3_silu_decode(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,

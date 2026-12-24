@@ -245,9 +245,134 @@ void gdp_conv3_silu_decode(const float* q_in, const float* k_in, const float* v_
     });
 }
 
+// gdp_conv3_silu_decode() and l2_norm_qk_decode() in one launch, their bits: a sub-group a row of q and of k, then 32
+// channels of v a sub-group.
+void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows, int k_rows, int width,
+                           int v_channels, float eps, float q_scale, float k_scale, void* stream) {
+    if (width % 32 || v_channels % 32) throw std::invalid_argument("nemochonk gdp_conv3_norm_decode: whole sub-groups");
+    const int rows = q_rows + k_rows;
+    launch(stream, grid(unsigned(rows + v_channels / 32), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
+        const Cu c{it};
+        const bool norm = c.bx() < rows;
+        const size_t base = norm ? size_t(c.bx()) * width : size_t(rows) * width + size_t(c.bx() - rows) * 32;
+        const int n = norm ? width : 32;
+        // x[i]: channel i of q, k and v counted through
+        const float* x = c.bx() < q_rows ? q_in : norm ? k_in - size_t(q_rows) * width : v_in - size_t(rows) * width;
+        const auto conv = [&](size_t i) {
+            const float* wc = w + i * 4;
+            float* st = state + i * 3;
+            const float s0 = st[0], s1 = st[1], s2 = st[2], v = x[i];
+            const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+            st[0] = s1, st[1] = s2, st[2] = v;
+            return y * sigmoid(y);
+        };
+        float ss = 0.0f;
+        for (int i = c.tx(); i < n; i += 32) {
+            const float y = conv(base + i);
+            out[base + i] = y;
+            ss += y * y;
+        }
+        if (!norm) return;
+        const float s = (c.bx() < q_rows ? q_scale : k_scale) / sycl::sqrt(sg_sum(ss) + eps);
+        for (int i = c.tx(); i < n; i += 32) out[base + i] *= s;
+    });
+}
+
 namespace {
 // A sub-group owns two columns of a head's state and runs the updates of every token on them, its PER * 32 values of
 // a column in registers; the next update's operands are loaded while this one is computed.
+template <int PER>
+inline void gdp_columns(int h, int j, int lane, const float* qn, const float* kn, const float* vv, const float* alpha,
+                        const float* beta, const float* dt, const float* ssm_a, float* s, float* out, int steps, int heads,
+                        int dim, int v_dim, int r, float* snap, size_t snap_stride, unsigned snaps) {
+    const bool two = j + 1 < v_dim;
+    const size_t k_row = size_t(heads) * dim, v_row = size_t(heads) * v_dim;
+    const size_t k_at = size_t(h) * dim + lane, v_at = size_t(h) * v_dim + j;
+    float *s0 = s + v_at * dim + lane, *s1 = s0 + dim;
+    float c0[PER], c1[PER], qs[PER], ks[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        c0[k] = s0[k * 32];
+        c1[k] = two ? s1[k * 32] : 0.0f;
+        qs[k] = qn[k_at + k * 32];
+        ks[k] = kn[k_at + k * 32];
+    }
+    const float dth = dt[h], ah = ssm_a[h];
+    float v0 = vv[v_at], v1 = two ? vv[v_at + 1] : 0.0f, b = beta[h];
+    float decay = sycl::exp(softplus(alpha[h] + dth) * ah);
+    for (int st = 0, t = 0, u = 0; st < steps; ++st) {
+        const bool last = u == r - 1, more = st + 1 < steps;
+        float kx[PER], qx[PER], v0x = 0.0f, v1x = 0.0f, bx = 0.0f, ax = 0.0f;
+        if (more) {
+            const size_t ns = size_t(st) + 1;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) kx[k] = kn[ns * k_row + k_at + k * 32];
+            v0x = vv[ns * v_row + v_at];
+            v1x = two ? vv[ns * v_row + v_at + 1] : 0.0f;
+            bx = beta[ns * heads + h];
+            if (last) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k) qx[k] = qn[size_t(t + 1) * k_row + k_at + k * 32];
+                ax = alpha[size_t(t + 1) * heads + h];
+            }
+        }
+        if (u == 0) {
+#pragma unroll
+            for (int k = 0; k < PER; ++k) c0[k] *= decay, c1[k] *= decay;
+        }
+        sycl::float2 sk(0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            sk[0] = sycl::fma(c0[k], ks[k], sk[0]);
+            sk[1] = sycl::fma(c1[k], ks[k], sk[1]);
+        }
+        const float g = sigmoid(b), d0 = (v0 - sg_sum(sk[0])) * g, d1 = (v1 - sg_sum(sk[1])) * g;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            c0[k] = sycl::fma(ks[k], d0, c0[k]);
+            c1[k] = sycl::fma(ks[k], d1, c1[k]);
+        }
+        if (last) {
+            float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                o0 = sycl::fma(c0[k], qs[k], o0);
+                o1 = sycl::fma(c1[k], qs[k], o1);
+            }
+            o0 = sg_sum(o0), o1 = sg_sum(o1);
+            if (lane == 0) {
+                out[size_t(t) * v_row + v_at] = o0;
+                if (two) out[size_t(t) * v_row + v_at + 1] = o1;
+            }
+            if (snap && t < 32 && (snaps & (1u << t))) {
+                float* m = snap + size_t(sycl::popcount(snaps & ((1u << t) - 1u))) * snap_stride + v_at * dim + lane;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) {
+                    m[k * 32] = c0[k];
+                    if (two) m[dim + k * 32] = c1[k];
+                }
+            }
+        }
+        if (more) {
+#pragma unroll
+            for (int k = 0; k < PER; ++k) ks[k] = kx[k];
+            v0 = v0x, v1 = v1x, b = bx;
+            if (last) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k) qs[k] = qx[k];
+                decay = sycl::exp(softplus(ax + dth) * ah);
+                ++t, u = 0;
+            } else {
+                ++u;
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        s0[k * 32] = c0[k];
+        if (two) s1[k * 32] = c1[k];
+    }
+}
 template <int PER>
 void gdp_launch(const float* qn, const float* kn, const float* vv, const float* alpha, const float* beta, const float* dt,
                 const float* ssm_a, float* s, float* out, int rows, int heads, int dim, int v_dim, int r, void* stream,
@@ -256,94 +381,8 @@ void gdp_launch(const float* qn, const float* kn, const float* vv, const float* 
     if (steps <= 0) return;
     launch(stream, grid(unsigned(heads * pairs), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
         const Cu c{it};
-        const int h = c.bx() / pairs, j = (c.bx() % pairs) * 2, lane = c.tx();
-        const bool two = j + 1 < v_dim;
-        const size_t k_row = size_t(heads) * dim, v_row = size_t(heads) * v_dim;
-        const size_t k_at = size_t(h) * dim + lane, v_at = size_t(h) * v_dim + j;
-        float *s0 = s + v_at * dim + lane, *s1 = s0 + dim;
-        float c0[PER], c1[PER], qs[PER], ks[PER];
-#pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            c0[k] = s0[k * 32];
-            c1[k] = two ? s1[k * 32] : 0.0f;
-            qs[k] = qn[k_at + k * 32];
-            ks[k] = kn[k_at + k * 32];
-        }
-        const float dth = dt[h], ah = ssm_a[h];
-        float v0 = vv[v_at], v1 = two ? vv[v_at + 1] : 0.0f, b = beta[h];
-        float decay = sycl::exp(softplus(alpha[h] + dth) * ah);
-        for (int st = 0, t = 0, u = 0; st < steps; ++st) {
-            const bool last = u == r - 1, more = st + 1 < steps;
-            float kx[PER], qx[PER], v0x = 0.0f, v1x = 0.0f, bx = 0.0f, ax = 0.0f;
-            if (more) {
-                const size_t ns = size_t(st) + 1;
-#pragma unroll
-                for (int k = 0; k < PER; ++k) kx[k] = kn[ns * k_row + k_at + k * 32];
-                v0x = vv[ns * v_row + v_at];
-                v1x = two ? vv[ns * v_row + v_at + 1] : 0.0f;
-                bx = beta[ns * heads + h];
-                if (last) {
-#pragma unroll
-                    for (int k = 0; k < PER; ++k) qx[k] = qn[size_t(t + 1) * k_row + k_at + k * 32];
-                    ax = alpha[size_t(t + 1) * heads + h];
-                }
-            }
-            if (u == 0) {
-#pragma unroll
-                for (int k = 0; k < PER; ++k) c0[k] *= decay, c1[k] *= decay;
-            }
-            sycl::float2 sk(0.0f, 0.0f);
-#pragma unroll
-            for (int k = 0; k < PER; ++k) {
-                sk[0] = sycl::fma(c0[k], ks[k], sk[0]);
-                sk[1] = sycl::fma(c1[k], ks[k], sk[1]);
-            }
-            const float g = sigmoid(b), d0 = (v0 - sg_sum(sk[0])) * g, d1 = (v1 - sg_sum(sk[1])) * g;
-#pragma unroll
-            for (int k = 0; k < PER; ++k) {
-                c0[k] = sycl::fma(ks[k], d0, c0[k]);
-                c1[k] = sycl::fma(ks[k], d1, c1[k]);
-            }
-            if (last) {
-                float o0 = 0.0f, o1 = 0.0f;
-#pragma unroll
-                for (int k = 0; k < PER; ++k) {
-                    o0 = sycl::fma(c0[k], qs[k], o0);
-                    o1 = sycl::fma(c1[k], qs[k], o1);
-                }
-                o0 = sg_sum(o0), o1 = sg_sum(o1);
-                if (lane == 0) {
-                    out[size_t(t) * v_row + v_at] = o0;
-                    if (two) out[size_t(t) * v_row + v_at + 1] = o1;
-                }
-                if (snap && t < 32 && (snaps & (1u << t))) {
-                    float* m = snap + size_t(sycl::popcount(snaps & ((1u << t) - 1u))) * snap_stride + v_at * dim + lane;
-#pragma unroll
-                    for (int k = 0; k < PER; ++k) {
-                        m[k * 32] = c0[k];
-                        if (two) m[dim + k * 32] = c1[k];
-                    }
-                }
-            }
-            if (more) {
-#pragma unroll
-                for (int k = 0; k < PER; ++k) ks[k] = kx[k];
-                v0 = v0x, v1 = v1x, b = bx;
-                if (last) {
-#pragma unroll
-                    for (int k = 0; k < PER; ++k) qs[k] = qx[k];
-                    decay = sycl::exp(softplus(ax + dth) * ah);
-                    ++t, u = 0;
-                } else {
-                    ++u;
-                }
-            }
-        }
-#pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            s0[k * 32] = c0[k];
-            if (two) s1[k * 32] = c1[k];
-        }
+        gdp_columns<PER>(c.bx() / pairs, (c.bx() % pairs) * 2, c.tx(), qn, kn, vv, alpha, beta, dt, ssm_a, s, out, steps, heads,
+                         dim, v_dim, r, snap, snap_stride, snaps);
     });
 }
 }  // namespace
@@ -362,26 +401,55 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
     else throw std::runtime_error("nemochonk gdp_recurrence: unsupported state dim " + std::to_string(dim));
 }
 
+namespace {
+// gdp_gate_norm_q8() of output row b, head h, whose recurrence outputs are at o; the 32 lanes together
+inline void gate_norm_head(const float* o, const float* gate, const float* ssm_norm, float* y, void* y_q8, int b, int h,
+                           int v_dim, float eps, int lane) {
+    const size_t base = size_t(b) * v_dim;
+    const float* nw = ssm_norm + size_t(h) * v_dim;
+    float v = 0.0f;
+    for (int i = lane; i < v_dim; i += 32) {
+        const float a = o[i] * silu(gate[base + i]);
+        v += a * a;
+    }
+    const float inv = 1.0f / sycl::sqrt(sg_sum(v) / float(v_dim) + eps);
+    for (int i = lane; i < v_dim; i += 32) {
+        const float val = o[i] * silu(gate[base + i]) * inv * nw[i];
+        y[base + i] = val;
+        if (y_q8) q81_store(val, base + i, y_q8);
+    }
+}
+}  // namespace
 void gdp_gate_norm_q8(const float* o, const float* gate, const float* ssm_norm, float* y, void* y_q8, int rows, int heads,
                       int v_dim, float eps, void* stream) {
     if (rows <= 0 || heads <= 0) return;
     // a sub-group a head: v_dim / 32 values a lane
     launch(stream, grid(unsigned(rows) * unsigned(heads), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
         const Cu c{it};
-        const size_t base = size_t(c.bx()) * v_dim;
-        const float* nw = ssm_norm + size_t(c.bx() % heads) * v_dim;
-        float v = 0.0f;
-        for (int i = c.tx(); i < v_dim; i += 32) {
-            const float a = o[base + i] * silu(gate[base + i]);
-            v += a * a;
-        }
-        const float inv = 1.0f / sycl::sqrt(sg_sum(v) / float(v_dim) + eps);
-        for (int i = c.tx(); i < v_dim; i += 32) {
-            const float val = o[base + i] * silu(gate[base + i]) * inv * nw[i];
-            y[base + i] = val;
-            if (y_q8) q81_store(val, base + i, y_q8);
-        }
+        gate_norm_head(o + size_t(c.bx()) * v_dim, gate, ssm_norm, y, y_q8, c.bx(), c.bx() % heads, v_dim, eps, c.tx());
     });
+}
+// gdp_recurrence() and gdp_gate_norm_q8() of one token in one launch, their bits: a work-group a head, whose sub-groups
+// leave their columns' outputs in local memory for the first of them.  False: not this shape, nothing launched.
+bool gdp_recurrence_gate_q8(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
+                            const float* beta, const float* dt_bias, const float* ssm_a, float* state, const float* gate,
+                            const float* ssm_norm, float* y, void* y_q8, int heads, int dim, int v_dim, int r, float eps,
+                            void* stream) {
+    if (heads <= 0 || v_dim % 32 || v_dim > 64 || (dim != 128 && dim != 64)) return false;
+    auto go = [&](auto per) {
+        constexpr int PER = decltype(per)::value;
+        with_local(stream, grid(unsigned(heads), 1, 1, unsigned(v_dim / 2 * 32)), size_t(v_dim), [=](const sycl::nd_item<3>& it, float* o) {
+            const Cu c{it};
+            const int h = c.bx(), lane = c.tx() & 31, sg = c.tx() >> 5;
+            gdp_columns<PER>(h, sg * 2, lane, q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, o - size_t(h) * v_dim, r,
+                             heads, dim, v_dim, r, nullptr, 0, 0);
+            sync_block(it);
+            if (sg == 0) gate_norm_head(o, gate, ssm_norm, y, y_q8, h, h, v_dim, eps, lane);
+        });
+    };
+    if (dim == 128) go(std::integral_constant<int, 4>{});
+    else go(std::integral_constant<int, 2>{});
+    return true;
 }
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads, int v_dim,
                    float eps, void* stream) {
@@ -482,16 +550,19 @@ bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, i
 }
 
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
-                          float* out, int n_embd, int n_expert, int latent, void* stream, float* host_out) {
+                          float* out, int n_embd, int n_expert, int latent, void* stream, float* host_out, void* latent_xq) {
     if (!gate_f32 || !latent_q8 || !shortcut || !shortcut_q8 || !out || n_embd <= 0 || n_embd % 128 || n_expert <= 0 ||
         latent <= 0)
         return false;
+    // latent_xq: a work-group of 32 rows leaves them in local memory and its first sub-group rounds them
+    if (latent_xq && (n_expert % 32 || latent % 32)) return false;
+    const int per = latent_xq ? 32 : 1;
     const auto* gate = static_cast<const float*>(gate_f32);
     const auto* lw = static_cast<const Q80*>(latent_q8);
     const auto* xq = static_cast<const Q81*>(shortcut_q8);
-    launch(stream, grid(unsigned(n_expert + latent), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
+    with_local(stream, grid(unsigned((n_expert + latent) / per), 1, 1, unsigned(32 * per)), 32, [=](const sycl::nd_item<3>& it, float* v) {
         const Cu c{it};
-        const int row = c.bx(), lane = c.tx();
+        const int row = c.bx() * per + (c.tx() >> 5), lane = c.tx() & 31;
         float acc = 0.0f;
         if (row < n_expert) {
             const float* wr = gate + size_t(row) * n_embd;
@@ -507,7 +578,11 @@ bool decode_router_latent(const void* gate_f32, const void* latent_q8, const flo
         if (lane == 0) {
             out[row] = acc;
             if (host_out) host_out[row] = acc;
+            if (latent_xq) v[row & 31] = acc;
         }
+        if (!latent_xq || c.bx() * per < n_expert) return;
+        sync_block(it);
+        if (c.tx() < 32) q81_store(v[lane], size_t(c.bx() * per - n_expert) + lane, latent_xq);
     });
     return true;
 }
