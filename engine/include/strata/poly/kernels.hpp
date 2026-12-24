@@ -272,6 +272,54 @@ void norm_add_norm_q8(const float* x, const float* w1, float* r, const float* w2
 /// moe_sum() onto acc, whose rms_norm() is added to r; acc and tmp are not to be read after it.
 void moe_sum_norm_add(const float* x, const float* wts, float* acc, const float* w, float* r, float* tmp, int n, int n_used,
                       int rows, float eps, void* stream);
+
+// ---- Bienenelfe 1.1 (Kolibri 1.1): sparse attention over keys and values rounded to NVFP4 (src/poly/bienenelfe.cpp)
+
+/// y = x rounded to NVFP4 and back, as ggml_round_nvfp4 does: every 16 values share a scale, max|x| / 6 but 2^-9 at
+/// least, rounded to FP8 E4M3, and a value is its quotient by the scale rounded to E2M1 (0, 0.5, 1, 1.5, 2, 3, 4, 6;
+/// ties to even), times the scale.  n is a multiple of 16; y may be x.
+void nvfp4_round(const float* x, float* y, size_t n, void* stream);
+/// The shape of the sparse attention: heads of `dim` values, n_head query heads over kv_heads key heads.  A query
+/// routes with the first n_route query heads over the first key head; it attends its first `sink` and last `recent`
+/// keys (itself among them) and the top_k of the others with the highest routing score.  A query that sees more than
+/// pool_blocks whole blocks of `block` keys first keeps the pool_blocks blocks with the best mean key.
+struct BieShape {
+    int dim = 128, n_head = 48, kv_heads = 4, n_route = 12;
+    int top_k = 2048, sink = 8, recent = 128, block = 16, pool_blocks = 1024;
+};
+/// The tokens of a call: `rows` of them from position `pos`, or with `at` from the position the card holds there (a
+/// recorded launch, sized for the positions below `room`).
+struct BieRows {
+    int64_t pos = 0;
+    int rows = 0;
+    const long long* at = nullptr;
+    int room = 0;
+};
+/// The keys of the whole blocks the call's last token sees: blk[b] (dim floats) is the mean of block b's keys of the
+/// first key head (kcache: fp16, kv_heads * dim a row), rounded to NVFP4.
+void bie_block_keys(const uint16_t* kcache, float* blk, const BieShape& s, const BieRows& r, void* stream);
+/// Each token's pool: a bit a block in pool (pool_words words a token; token t's at slot + t, or with slot < 0 at its
+/// position modulo pool_rows), set for the pool_blocks whole blocks it sees with the highest score, the earlier block
+/// among equals.  A token that sees pool_blocks whole blocks or fewer writes nothing: its pool is every key.
+/// qr: the queries rounded (nvfp4_round()), n_head * dim floats a token, of which the first n_route heads route.
+/// score: scratch of r.rows floats a block.
+void bie_pool(const float* qr, const float* blk, uint32_t* pool, int pool_rows, int pool_words, int slot, float* score,
+              const BieShape& s, const BieRows& r, void* stream);
+/// Each token's selection among the keys from `sink` to its position less `recent`: in sel (sel_stride ints a token)
+/// their number and then their rows in rising order, the top_k with the highest routing score, the earlier key among
+/// equals, or all of them when they are no more.  With pool (bie_pool()'s, null: none), a token that sees more than
+/// pool_blocks whole blocks selects among its pool's keys only.  score: scratch of score_floats floats, r.rows a key
+/// at least (std::invalid_argument); with bie_select_floats() a token and key, a batch's products are oneMKL's (the
+/// same scores but for the order of the sums: keys at the cut may differ from the kernel's own).
+void bie_select(const float* qr, const uint16_t* kcache, const uint32_t* pool, int pool_rows, int pool_words, int slot,
+                float* score, size_t score_floats, int32_t* sel, int sel_stride, const BieShape& s, const BieRows& r,
+                void* stream);
+/// The scratch floats a token and key that bie_select() wants for a batch's products.
+inline int bie_select_floats(const BieShape& s) { return s.n_route + 2; }
+/// The attention of the tokens over their sink, selected and recent keys.  q: n_head * dim a token; kcache and
+/// vcache: fp16, kv_heads * dim a row; out: n_head * dim a token.
+void bie_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel, int sel_stride,
+                float* out, float scale, const BieShape& s, const BieRows& r, void* stream);
 #endif
 #if !defined(STRATA_GPU_METAL)
 /// swiglu_clamp_rows fused with Q8_1 quantization directly into q8 (requires n % 32 == 0, bitwise native_quantize_q8_1).

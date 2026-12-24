@@ -10,6 +10,14 @@
 // and the six a token takes are picked on the router's scores and the selection bias, then weighted by the
 // sigmoid of the bare scores, which are not made to sum to one.  The output matrix is its own, not the token
 // table's, so the logits are read as they come.
+//
+// Bienenelfe 1.1 (published at first as Kolibri 1.1) is the same model with three changes, which a file shows by its
+// attention.indexer keys: the first layers have a dense FFN in place of the experts; the fifth layer of every five
+// attends sparsely, each token its first 8 and last 128 keys and the 2,048 others its routing picks, over keys and
+// values rounded to NVFP4; and some of those layers have no keys and values of their own but read an earlier layer's.
+// The routing is the first key head's 12 query heads over that head's keys, both rounded to NVFP4.  An indexer layer
+// sets the pool the picks are made from: every key, or for a token that sees more than 1,024 whole blocks of 16 keys
+// the 1,024 blocks with the best mean key; the sparse layers after it pick from that pool.  SYCL only so far.
 #pragma once
 
 #include "engine.hpp"
@@ -64,6 +72,13 @@ private:
         bool swa = false;   ///< attends a sliding window; its caches are rings and it turns its queries and keys
         int n_rot = 0;      ///< the values of a head the rotary embedding turns (0: none, as the full layers')
         Dev wq, wk, wv, wo, q_norm, k_norm, post_attn, post_ffn;
+        // Bienenelfe 1.1
+        bool sparse = false;    ///< attends its sink, recent and selected keys, over keys and values rounded to NVFP4
+        bool indexer = false;   ///< a sparse layer that sets the pool its and the following sparse layers' picks are from
+        bool own_kv = true;     ///< it has keys and values of its own; else keys and vals are layer kv_src's
+        int kv_src = -1;        ///< the layer whose keys and values it attends (itself with own_kv)
+        bool dense = false;     ///< a dense FFN in place of the experts
+        Dev ffn_gate, ffn_up, ffn_down;
         uint16_t* keys = nullptr;   ///< rows of n_kv * head_dim, fp16: max_context of them, or ring_ in a window layer
         uint16_t* vals = nullptr;
         // --kv q8_0 keeps those rows as ggml Q8_0 instead: n_kv * head_dim int8 codes and an fp16 scale a 32-value
@@ -80,6 +95,9 @@ private:
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
     void attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
     void attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half);
+    void attn_sparse(Block& B, int64_t pos, int n, const long long* at);
+    void attn_sparse_row(Block& B, int i);
+    void dense_tail(Layer& L, int il, int n);
     void store(const float* x, uint16_t* cache, const Block& B, int64_t pos, int n);
     void store_q8(const float* x, int8_t* codes, uint16_t* scales, const Block& B, int64_t pos, int n);
     void save_ring(const Block& B, int64_t pos, uint8_t*& dst);
@@ -97,6 +115,18 @@ private:
     int n_swa_ = 0;           ///< window layers this card runs
     SwaRingWatermark swa_wm_; ///< per-sequence earliest intact row in SWA rings
     int chunk_ = 1;           ///< tokens the attention takes at a time
+
+    // Bienenelfe 1.1's sparse attention (sparse_: the file has it)
+    bool sparse_ = false;
+    int n_dense_lead_ = 0;            ///< the first layers with a dense FFN
+    int top_k_ = 0, pool_block_ = 0, pool_blocks_ = 0;   ///< attention.indexer.top_k, the keys of a block, a pool's blocks
+    std::vector<uint8_t> indexer_;    ///< per layer: it sets the pool
+    std::vector<int> kv_src_;         ///< per layer: the layer whose keys and values it attends
+    float* qr_ = nullptr;             ///< a call's queries rounded to NVFP4: the routing reads their first heads
+    float* blk_ = nullptr;            ///< the blocks' mean keys of the indexer layer a call is in
+    uint32_t* pool_ = nullptr;        ///< pool_rows_ tokens' pools, a bit a block, pool_words_ words each
+    int pool_rows_ = 0, pool_words_ = 0;
+    int32_t* sel_ = nullptr;          ///< a call's selections: their number and top_k_ rows a token
 
     // device scratch
     float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,

@@ -1,5 +1,6 @@
 // src/poly/kolibri1.cpp - the layers of Kolibri 1.  The reference for the math is llama.cpp's kolibri1 graph
-// (src/models/kolibri1.cpp).
+// (src/models/kolibri1.cpp), and for Bienenelfe 1.1 its bienenelfe1 graph (src/models/bienenelfe1.cpp) and
+// transformers' bienenelfe1_1.
 #include "kolibri1.hpp"
 
 #include "runtime.hpp"
@@ -26,6 +27,12 @@ constexpr size_t kQ8WorkRows = 2048;
 constexpr int64_t kGatingSigmoidLogitAdd = 5;
 // route_rows()'s gate for it, its own count of the gates.
 constexpr int kGateSigmoidLogitAdd = 3;
+// LLM_EXPERT_GATING_FUNC_TYPE_SIGMOID, which the files of llama.cpp's bienenelfe1 converter have: its graph adds the
+// selection bias to the scores itself and weighs by the sigmoid of the bare scores, so the same routing.
+constexpr int64_t kGatingSigmoid = 2;
+// Bienenelfe 1.1: the first and the latest keys every token of a sparse layer attends (llama.cpp's
+// BIENENELFE_N_SINK and BIENENELFE_N_RECENT, transformers' index_num_sink_tokens and index_num_local_tokens)
+constexpr int kSink = 8, kRecent = 128;
 
 // A value a file gives once for the model or once a layer.
 int64_t of_layer(const MetaValue& v, int il) {
@@ -60,7 +67,8 @@ void Kolibri1::load_geometry() {
     gelu_ = false;
     need(n_moe_ == 0 && n_expert_ > 0 && n_ff_exp_ > 0 && n_ff_shexp_ > 0, "no routed experts");
     const MetaValue* gating = find("expert_gating_func");
-    need(gating && (int64_t) gating->u == kGatingSigmoidLogitAdd, "expert_gating_func is not 5 (sigmoid_logit_add)");
+    need(gating && ((int64_t) gating->u == kGatingSigmoidLogitAdd || (int64_t) gating->u == kGatingSigmoid),
+         "expert_gating_func is neither 5 (sigmoid_logit_add) nor 2 (sigmoid)");
     const MetaValue* shared = find("expert_shared_count");
     need(!shared || (int) shared->u == 1, "expert_shared_count is not 1");
     const MetaValue* wnorm = find("expert_weights_norm");
@@ -89,6 +97,50 @@ void Kolibri1::load_geometry() {
         std::fprintf(stderr, "strata-poly: q8_0 KV cache: %zu bytes a row\n", row_bytes);
     }
     theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) head_dim_);
+
+    // Bienenelfe 1.1, by its keys (its first files still name the architecture kolibri1): a dense FFN in the first
+    // layers, and sparse attention in the layers without a window
+    const MetaValue* lead = find("leading_dense_block_count");
+    n_dense_lead_ = lead ? (int) lead->u : 0;
+    need(n_dense_lead_ >= 0 && n_dense_lead_ < n_layer_, "bad leading_dense_block_count");
+    if (n_dense_lead_ > 0) {
+        n_ff_ = shape_i("feed_forward_length");
+        need(n_ff_ > 0, "bad feed_forward_length");
+    }
+    const MetaValue* top = find("attention.indexer.top_k");
+    sparse_ = top && top->u > 0;
+    indexer_.assign((size_t) n_layer_, 0);
+    kv_src_.resize((size_t) n_layer_);
+    for (int il = 0; il < n_layer_; ++il) kv_src_[(size_t) il] = il;
+    if (!sparse_) return;
+    top_k_ = (int) top->u;
+    pool_block_ = (int) must("attention.indexer.candidate_block_size").u;
+    pool_blocks_ = (int) must("attention.indexer.candidate_top_k_blocks").u;
+    const MetaValue& types = must("attention.indexer.types");
+    const MetaValue& sources = must("attention.kv_source_map");
+    need(top_k_ > 0 && pool_block_ > 0 && pool_blocks_ > 0 && head_dim_ % 16 == 0, "bad sparse attention (attention.indexer.*)");
+    bool has_indexer = false;
+    for (int il = 0; il < n_layer_; ++il) {
+        const bool swa = swa_[(size_t) il] != 0, idx = of_layer(types, il) != 0;
+        const int64_t src = of_layer(sources, il);
+        // as llama.cpp checks them: a window layer is no indexer and has its own keys; a sparse layer needs an
+        // indexer at or before it, and its keys are an earlier sparse layer's own
+        const bool ok = swa ? !idx && src == il
+                            : (idx || has_indexer) && src >= 0 && src <= il && !swa_[(size_t) src] &&
+                                  kv_src_[(size_t) src] == (int) src;
+        if (!ok)
+            throw std::runtime_error("unsupported model: bad indexer or kv_source_map entry of layer " + std::to_string(il));
+        indexer_[(size_t) il] = idx;
+        kv_src_[(size_t) il] = (int) src;
+        has_indexer |= !swa && idx;
+    }
+    need(!q8(), "--kv q8_0 is not for Bienenelfe 1.1: its sparse layers attend keys and values rounded to NVFP4, "
+                "which the fp16 cache holds as they are");
+#if defined(STRATA_GPU_SYCL)
+    need(head_dim_ == 128 && pool_block_ == 16, "the sparse attention's kernels take heads of 128 values and blocks of 16 keys");
+#else
+    need(false, "Bienenelfe 1.1 (Kolibri 1.1): its sparse attention has kernels on the SYCL backend only so far");
+#endif
 }
 
 void Kolibri1::load_layer(int il) {
@@ -104,16 +156,31 @@ void Kolibri1::load_layer(int il) {
     if (!B.swa) ++n_full_;   // the layers whose rows the card's rows hold
     L.attn_norm = f32("attn_norm.weight", n_embd_);
     B.wq = mat("attn_q.weight", n_embd_, (int64_t) n_head_ * head_dim_);
-    B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
-    B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+    // Bienenelfe 1.1: a layer without a window is sparse, and may read an earlier layer's keys and values
+    B.sparse = sparse_ && !B.swa;
+    B.indexer = B.sparse && indexer_[(size_t) il] != 0;
+    B.kv_src = kv_src_[(size_t) il];
+    B.own_kv = B.kv_src == il;
+    if (!B.swa && !B.own_kv) --n_full_;   // no rows of its own
+    if (B.own_kv) {
+        B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.k_norm = f32("attn_k_norm.weight", head_dim_);
+    }
     B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
     B.q_norm = f32("attn_q_norm.weight", head_dim_);
-    B.k_norm = f32("attn_k_norm.weight", head_dim_);
     // the sandwich norm: the attention's own output, before it goes into the residual
     B.post_attn = f32("post_attention_norm.weight", n_embd_);
     L.ffn_norm = f32("ffn_norm.weight", n_embd_);
     B.post_ffn = f32("post_ffw_norm.weight", n_embd_);
 
+    if (il < n_dense_lead_) {   // Bienenelfe 1.1's first layers: a dense FFN, no experts
+        B.dense = true;
+        B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
+        B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
+        B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+        return;
+    }
     load_moe(il, true);   // the shared expert beside the routed ones
 
     const TensorInfo* b = tensor(il, "exp_probs_b.bias");
@@ -191,12 +258,41 @@ void Kolibri1::alloc_caches() {
             kv += ring_ * row;
             B.vals = kv;
             kv += ring_ * row;
-        } else {
+        } else if (B.own_kv) {
             B.keys = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
             B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
         }
     }
+    // Bienenelfe 1.1: the layers that read another's keys and values, and the pool a layer's picks are made from, are
+    // on one card.  (A split would need the source layer's new rows and the tokens' pools carried to the next card
+    // in every call.)
+    for (int il = 0, idx = -1; il < (int) blocks_.size(); ++il) {
+        Block& B = blocks_[(size_t) il];
+        if (!B.sparse) continue;
+        if (B.indexer) idx = il;
+        if (!runs(il)) continue;
+        if (!runs(B.kv_src) || !runs(idx))
+            throw std::runtime_error(
+                "Bienenelfe 1.1: layer " + std::to_string(il) + " attends the keys of layer " + std::to_string(B.kv_src) +
+                " and picks from the pool of layer " + std::to_string(idx) +
+                ", which a layer split puts on another card.  Run the model on one card (no --layer-split, one device)");
+        if (!B.own_kv) {
+            B.keys = blocks_[(size_t) B.kv_src].keys;
+            B.vals = blocks_[(size_t) B.kv_src].vals;
+        }
+    }
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), 1, (size_t) rows_);
+    if (sparse_ && !sel_) {
+        // a token's pool has a bit a block; the pools of as many tokens as two calls have, by position, so that a
+        // call's tokens keep theirs from the indexer layer to the layers after it whatever goes through between
+        pool_rows_ = 2 * std::max(rows_, kStageRows);
+        pool_words_ = (int) (((int64_t) opt_.max_context / pool_block_ + 31) / 32);
+        if (opt_.max_context / pool_block_ > pool_blocks_) {
+            pool_ = (uint32_t*) dmalloc((size_t) pool_rows_ * pool_words_ * sizeof(uint32_t), "the indexer's pools");
+            blk_ = (float*) dmalloc((size_t) (opt_.max_context / pool_block_) * head_dim_ * sizeof(float), "the indexer's blocks");
+        }
+        sel_ = (int32_t*) dmalloc((size_t) rows_ * (top_k_ + 1) * sizeof(int32_t), "the sparse attention's picks");
+    }
 }
 
 // Per-token buffers hold rows_ tokens, row after row.
@@ -208,6 +304,7 @@ void Kolibri1::assign_scratch() {
     k_ = fbuf(kv);
     v_ = fbuf(kv);
     att_ = fbuf(heads);
+    if (sparse_) qr_ = fbuf(heads);
     score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);
     // STRATA_KV_INT8=1 reads the q8_0 cache with attend_int8's dp4a instead of the float q8 readers and the
     // dequantized prompt batch.  Opt-in: it changes the arithmetic (the queries are quantized too).
@@ -271,7 +368,7 @@ void Kolibri1::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
     const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
     for (const Block& B : blocks_) {
-        if (B.swa || !B.keys || bytes == 0) continue;   // a window layer's rows are its state, another's card's
+        if (B.swa || !B.keys || !B.own_kv || bytes == 0) continue;   // a window layer's rows are its state, another's card's
         for (const uint16_t* cache : {B.keys, B.vals}) {
             ck(cudaMemcpy(dst, (const uint8_t*) cache + (size_t) first * row, bytes, cudaMemcpyDeviceToHost),
                "save rows");
@@ -309,7 +406,7 @@ void Kolibri1::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
     }
     const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
     for (const Block& B : blocks_) {
-        if (B.swa || !B.keys || bytes == 0) continue;   // as save_card_rows() skips them
+        if (B.swa || !B.keys || !B.own_kv || bytes == 0) continue;   // as save_card_rows() skips them
         for (uint16_t* cache : {B.keys, B.vals}) {
             ck(cudaMemcpy((uint8_t*) cache + (size_t) first * row, src + (size_t) (first - from) * row, bytes,
                           cudaMemcpyHostToDevice),
@@ -475,7 +572,7 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
     const long long* rot = at ? at + 1 : nullptr;   // and the turn each of them is given, read there too
     bool stored = false;
 #if defined(STRATA_GPU_SYCL)
-    if (fused_ && at && !q8() && !xq_is_half && n < kStageRows) {
+    if (fused_ && at && !q8() && !xq_is_half && n < kStageRows && !B.sparse) {
         SameX same(*this);
         lin(B.wq, xn_, qraw_, n, xq_in);
         lin(B.wk, xn_, kraw_, n, xq_in);
@@ -491,6 +588,7 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
         else lin(B.wq, xn_, qraw_, n, xq_in);
         head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, B.n_rot, theta_scale_, pos, n, rms_eps_,
                        st_, nullptr, nullptr, 1, rot);
+        if (B.own_kv) {
         if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
         else lin(B.wk, xn_, kraw_, n, xq_in);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, B.n_rot, theta_scale_, pos, n, rms_eps_, st_,
@@ -498,7 +596,9 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
         if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
         else lin(B.wv, xn_, v_, n, xq_in);   // the values are not normed: the full layers have no position, and their queries
                                              // and keys have no turn there either (n_rot is 0)
+        }
     }
+    if (B.sparse) return attn_sparse(B, pos, n, at);
     const bool is_q8 = q8();
     if (stored) {
     } else if (is_q8) {
@@ -541,10 +641,12 @@ void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
         SameX same(*this);
         if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
         else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (B.own_kv) {
         if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
         else lin(B.wk, xn_, kraw_, n, xq_in);
         if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
         else lin(B.wv, xn_, v_, n, xq_in);
+        }
     }
     const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
@@ -554,6 +656,10 @@ void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
         const long long* ai = at_ + 2 * i;
         head_norm_rope(qraw_ + i * hq, head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, B.n_rot, theta_scale_, 0,
                        1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1);
+        if (B.sparse) {
+            attn_sparse_row(B, i);
+            continue;
+        }
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, B.n_rot, theta_scale_, 0,
                        1, rms_eps_, st_, nullptr, nullptr, 1, ai + 1);
         Kvq8 kq{}, vq{};
@@ -585,6 +691,129 @@ void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     lin(B.wo, att_, ao_, n);
 }
 
+// Bienenelfe 1.1's sparse attention of n tokens from position pos, their normed queries in q_ and, in a layer with its
+// own, their normed keys in k_ and their values in v_.  The keys and values go into the cache rounded to NVFP4.  A
+// token that sees no more keys than it may attend (sink, picks and recent) attends them all, which is the causal
+// attention; so a call's tokens are dense first and sparse after, as their positions are, and a recorded launch is
+// one or the other by the rows it is sized for.
+void Kolibri1::attn_sparse(Block& B, int64_t pos, int n, const long long* at) {
+#if defined(STRATA_GPU_SYCL)
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
+    if (B.own_kv) {
+        nvfp4_round(k_, k_, (size_t) n * kv, st_);
+        nvfp4_round(v_, v_, (size_t) n * kv, st_);
+        store(k_, B.keys, B, pos, n);
+        store(v_, B.vals, B, pos, n);
+    }
+    const int budget = kSink + top_k_ + kRecent, sized = at ? room(n) : 0;
+    const int dense = at ? (sized <= budget ? n : 0) : (int) std::clamp<int64_t>(budget - pos, 0, n);
+    if (dense >= kStageRows) {
+        attend_batch(blas_, q_, B.keys, B.vals, pos, dense, score_, (size_t) chunk_ * n_head_ * opt_.max_context, awork_,
+                     att_, head_dim_, n_head_, n_kv_, scale, st_);
+    } else if (dense > 0) {
+        attend(q_, B.keys, B.vals, pos, dense, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false, at,
+               sized);
+    }
+    if (dense < n) {
+        const int m = n - dense;
+        const float* q = q_ + (size_t) dense * hq;
+        BieShape s;
+        s.dim = head_dim_, s.n_head = n_head_, s.kv_heads = n_kv_, s.n_route = n_head_ / n_kv_;
+        s.top_k = top_k_, s.sink = kSink, s.recent = kRecent, s.block = pool_block_, s.pool_blocks = pool_blocks_;
+        const BieRows all{pos + dense, m, at, sized};
+        const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+        const int64_t keys = at ? sized : pos + n;
+        // a batch's pieces leave room for oneMKL's products, as long as a piece is a batch still
+        int piece = (int) std::min<size_t>((size_t) m, score_floats / (size_t) keys);
+        if (piece < 1 || (at && piece < m)) throw std::logic_error("Bienenelfe 1.1: no room for a token's routing scores");
+        if (!at && m >= kStageRows)
+            piece = std::max(std::min(piece, kStageRows), (int) std::min<size_t>((size_t) m, score_floats / ((size_t) keys * bie_select_floats(s))));
+        nvfp4_round(q, qr_, (size_t) m * hq, st_);
+        // the pool of a token that sees more whole blocks than a pool holds, set by the indexer layers
+        const bool pooled = keys / pool_block_ > pool_blocks_;
+        if (pooled && B.indexer) bie_block_keys(B.keys, blk_, s, all, st_);
+        const int stride = top_k_ + 1;
+        for (int first = 0, c = 0; first < m; first += c) {
+            c = std::min(piece, m - first);
+            const BieRows r{pos + dense + first, c, at, sized};
+            if (pooled && B.indexer)
+                bie_pool(qr_ + (size_t) first * hq, blk_, pool_, pool_rows_, pool_words_, -1, score_, s, r, st_);
+            bie_select(qr_ + (size_t) first * hq, B.keys, pooled ? pool_ : nullptr, pool_rows_, pool_words_, -1, score_,
+                       score_floats, sel_ + (size_t) first * stride, stride, s, r, st_);
+        }
+        bie_attend(q, B.keys, B.vals, sel_, stride, att_ + (size_t) dense * hq, scale, s, all, st_);
+    }
+    lin(B.wo, att_, ao_, n);
+#else
+    (void) B, (void) pos, (void) n, (void) at;
+    throw std::logic_error("Bienenelfe 1.1's sparse attention has no kernels on this backend");
+#endif
+}
+
+// The same for row i of step()'s rows, in the row's own sequence: its query is normed, its key and value are not yet.
+void Kolibri1::attn_sparse_row(Block& B, int i) {
+#if defined(STRATA_GPU_SYCL)
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
+    const Row& r = rows_of_[i];
+    const long long* ai = at_ + 2 * i;
+    uint16_t* kc = (uint16_t*) seq_buf(r.seq, B.keys);
+    uint16_t* vc = (uint16_t*) seq_buf(r.seq, B.vals);
+    if (B.own_kv) {
+        head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, 0, theta_scale_, 0, 1, rms_eps_,
+                       st_, nullptr, nullptr, 1, ai + 1);
+        nvfp4_round(k_ + i * kv, k_ + i * kv, kv, st_);
+        nvfp4_round(v_ + i * kv, v_ + i * kv, kv, st_);
+        store_f16_at(k_ + i * kv, kc, (int) kv, ai, 1, 0, st_);
+        store_f16_at(v_ + i * kv, vc, (int) kv, ai, 1, 0, st_);
+    }
+    const int64_t keep = pos_;
+    pos_ = r.pos;   // room(1) sizes the launch for the row's own place in its sequence
+    const int sized = room(1);
+    pos_ = keep;
+    if (sized <= kSink + top_k_ + kRecent) {
+        attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false,
+               ai, sized);
+        return;
+    }
+    BieShape s;
+    s.dim = head_dim_, s.n_head = n_head_, s.kv_heads = n_kv_, s.n_route = n_head_ / n_kv_;
+    s.top_k = top_k_, s.sink = kSink, s.recent = kRecent, s.block = pool_block_, s.pool_blocks = pool_blocks_;
+    const BieRows one{r.pos, 1, ai, sized};
+    const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
+    nvfp4_round(q_ + i * hq, qr_ + i * hq, hq, st_);
+    const bool pooled = sized / pool_block_ > pool_blocks_;
+    const int stride = top_k_ + 1;
+    if (pooled && B.indexer) {
+        bie_block_keys(kc, blk_, s, one, st_);
+        bie_pool(qr_ + i * hq, blk_, pool_, pool_rows_, pool_words_, i, score_, s, one, st_);
+    }
+    bie_select(qr_ + i * hq, kc, pooled ? pool_ : nullptr, pool_rows_, pool_words_, i, score_, score_floats,
+               sel_ + (size_t) i * stride, stride, s, one, st_);
+    bie_attend(q_ + i * hq, kc, vc, sel_ + (size_t) i * stride, stride, att_ + i * hq, scale, s, one, st_);
+#else
+    (void) B, (void) i;
+    throw std::logic_error("Bienenelfe 1.1's sparse attention has no kernels on this backend");
+#endif
+}
+
+// The rest of a layer with a dense FFN (Bienenelfe 1.1's first layers): the attention's output normed into the
+// residual, the FFN of the residual's norm, and its output normed into the residual.
+void Kolibri1::dense_tail(Layer& L, int il, int n) {
+    Block& B = blocks_[(size_t) il];
+    rms_norm(ao_, fp(B.post_attn), cur_, n_embd_, n, rms_eps_, st_);
+    dbg("attn", il, cur_, n_embd_);
+    bool half = false;
+    const void* const xq = norm_proj_in(r_, cur_, fp(L.ffn_norm), xn_, xq_, half, n);
+    dbg("ffn_in", il, xn_, n_embd_);
+    dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, xn_, n >= kStageRows ? nullptr : xq, half, fo_, n, /*gelu=*/false,
+                    INFINITY);
+    dbg("ffn", il, fo_, n_embd_);
+    rms_norm(fo_, fp(B.post_ffn), cur_, n_embd_, n, rms_eps_, st_);
+    axpy(cur_, 1.f, r_, n * n_embd_, true, st_);
+}
+
 // A layer from its input to its router's copy.  A norm and its quantization are one launch, and so are the
 // attention's sum into the residual and the next norm.  A prompt batch's MoE (moe_rows) does its own routing.
 void Kolibri1::layer_head(Layer& L, int il, int n) {
@@ -595,6 +824,7 @@ void Kolibri1::layer_head(Layer& L, int il, int n) {
         dbg("attn_in", il, xn_, n_embd_);
         attn(blocks_[(size_t) il], pos_, n, attn_xq, attn_half);
     }
+    if (blocks_[(size_t) il].dense) return dense_tail(L, il, n);
 #if defined(STRATA_GPU_SYCL)
     if (fused_ && !batched(L, n)) {
         hip_xn_f16_rows_ = 0;

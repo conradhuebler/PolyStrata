@@ -313,7 +313,7 @@ key, so a model the engine cannot run is listed as unavailable with the reason i
 | `gemma4` | `Gemma4` |
 | `deepseek4` | `DeepSeek4` |
 | `lfm2moe` | `Lfm2Moe` |
-| `kolibri1` | `Kolibri1` |
+| `kolibri1`, `bienenelfe1` | `Kolibri1` (Bienenelfe 1.1 by its sparse attention keys: SYCL only, [models/kolibri.md](models/kolibri.md#bienenelfe-11-kolibri-11)) |
 | `clover_moe` | `Qwen35` |
 | `qwen3next` | `Qwen3Next` |
 

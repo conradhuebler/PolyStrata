@@ -55,7 +55,7 @@ target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 
 # the kernels strata-poly calls
 set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp ${_poly_dir}/src/poly/mmvq_xe2.cpp ${_poly_dir}/src/poly/attend_xe2.cpp
-                  ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
+                  ${_poly_dir}/src/poly/bienenelfe.cpp ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
                   ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                   ${_poly_dir}/src/poly/dflash2_kernels.cpp ${_poly_dir}/src/poly/draft_head_q4.cpp
@@ -76,6 +76,7 @@ set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/p
                             ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                             ${_poly_dir}/src/poly/draft_head_q4.cpp ${_poly_dir}/src/poly/draft_head_screen.cpp
                             ${_poly_dir}/src/poly/nemochonk_kernels.cpp ${_poly_dir}/src/poly/mmvq_xe2.cpp ${_poly_dir}/src/poly/attend_xe2.cpp
+                            ${_poly_dir}/src/poly/bienenelfe.cpp
                             PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
@@ -137,7 +138,7 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec nemochonk attend_xe2 kolibri_fused)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec nemochonk attend_xe2 kolibri_fused bienenelfe)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
@@ -145,6 +146,8 @@ if(BUILD_TESTING)
     add_test(NAME poly_sycl_${t} COMMAND poly_sycl_${t}_test)
     set_tests_properties(poly_sycl_${t} PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu)
   endforeach()
+  # its host reference is ggml's rounding, operation for operation: no reciprocal for a division, no reordered sum
+  target_compile_options(poly_sycl_bienenelfe_test PRIVATE -fp-model=precise)
   # the DFlash2 drafter's XMX attention: both query tiles a work-group = a tile a work-group, bitwise
   add_executable(poly_sycl_df2_attn_test ${_poly_dir}/poly_tests/df2_attn_test.cpp)
   target_compile_options(poly_sycl_df2_attn_test PRIVATE ${_poly_sycl_flags})
