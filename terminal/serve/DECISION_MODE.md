@@ -99,6 +99,9 @@ A cache miss uses the same read shape. The score response includes
 The stable mode gives up reuse of the changing transcript beyond the static
 cut. It freezes automatic offloaded expert scheduling for the scoring request
 (half of the eligible experts on CPU), respecting a fixed CPU share if set.
+For Qwen4, stable scoring keeps the separate attention preparation and KV
+store steps to preserve the reduction order. Ordinary generation can still
+use fused attention preparation.
 A fixed placement, tokenizer, and backend still matter. This is no guarantee
 of bitwise reproducibility across devices, backends or unrelated configurations.
 Omitting both new options preserves the existing chat and incremental protocols.
