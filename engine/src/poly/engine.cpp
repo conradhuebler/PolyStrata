@@ -21487,6 +21487,19 @@ void* Engine::record(F&& work, bool run_if_not) {
     return exec;
 }
 
+// A family's own recording of part of a layer (replay_part() in engine.hpp).
+bool Engine::part_graphs(int n) const {
+    return opt_.graphs && can_record(n) && !opt_.dump && !prompt_scratch_ && !image_at(pos_);
+}
+
+void Engine::replay_part(std::vector<void*>& made, size_t key, const std::function<void()>& work) {
+    if (made.size() <= key) made.resize(key + 1, nullptr);
+    if (!made[key]) made[key] = record(work);   // null: `work` has run unrecorded
+    if (!made[key]) return;
+    on_graph_launch();
+    ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
+}
+
 // What a recording of `work` holds, launched one by one: the same launches, reading their positions from at_.
 // (direct_: a whole pass answers the doorbell layer by layer then, as run()'s layer by layer path does: the card waits
 // for each layer's answer, and a pass's launches would fill the queue the host hands them to before it answered)

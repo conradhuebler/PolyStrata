@@ -769,6 +769,10 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         t0 = t1;
     };
     Block& B = blocks_[(size_t) il];
+    if (n == 1 && !prof && B.mixer == Mixer::kGdp && !rows_step(n) && !basinkv_on() && snap_bits_ == 0) {
+        layer_head_dec(L, B, il);
+        return;
+    }
     // Pre-mixer read (and the shortcut read from the same streams, while they are still pre-mixer), fused with the
     // RMS norm(s).
     if (B.ffn == Ffn::kMoe)
@@ -836,6 +840,99 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         nemo_prof_add(22, nemo_now_ms() - host_start);
         nemo_prof_frame(n);
     }
+}
+
+// STRATA_NEMO_GRAPHS=0: the launches of layer_head_dec()'s front part are made one by one, not replayed.
+bool Nemochonk::dec_graphs() const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NEMO_GRAPHS");
+        return !(v && v[0] == '0');
+    }();
+    return on && part_graphs(1);
+}
+
+// One token through a recurrent (GDP) layer.  Its launches up to the router's host work (the mixer, the shared expert,
+// the router and latent kernel with its pinned copy) are the same for every token: they are recorded once, a graph a
+// layer, and replayed with one call.  Then this thread routes and launches the experts, which depend on the router's
+// answer (a layer without routed experts has nothing after its front part).  Same launches, same order as
+// layer_head() makes for them one by one.
+void Nemochonk::layer_head_dec(Layer& L, Block& B, int il) {
+    constexpr int n = 1;
+    const bool moe = B.ffn == Ffn::kMoe;
+    const auto front = [&] {
+        if (moe)
+            nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), fp(B.hc_moe_read), fp(B.ffn_pre_exp_norm),
+                                    xn_, shortcut_, xq_, n_embd_, n, rms_eps_, st_, xq_short_);
+        else
+            nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_,
+                                    n_embd_, n, rms_eps_, st_);
+        if (moe) {
+            bool routed_latent = false, host_written = false;
+            if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+                B.latent_down.scale == 1.0f) {
+                host_written = router_host_write();
+                routed_latent = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
+                                                                dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
+                                                                host_written ? h_dec_log_ : nullptr);
+            }
+            if (!routed_latent) {
+                host_written = false;
+                lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
+                lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
+            }
+            if (!host_written)
+                ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "router and latent");
+            // recorded, the event is one of the graph's nodes that this thread may wait for (external), run again
+            // with each launch; unrecorded, it is an ordinary event
+            cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+            ck(cudaStreamIsCapturing(cs(st_), &capturing), "capture status");
+            ck(cudaEventRecordWithFlags((cudaEvent_t) moe_ev_, cs(st_),
+                                        capturing == cudaStreamCaptureStatusActive ? cudaEventRecordExternal
+                                                                                   : cudaEventRecordDefault),
+               "moe ready");
+            kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+        }
+        gdp_layer(B, il, n);
+        if (B.ffn == Ffn::kNone) {
+            nemochonk::hc3_write(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, n_embd_, n, st_);
+            return;
+        }
+        nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
+                                      xn_, xq_, n_embd_, n, rms_eps_, st_);
+        if (moe) {
+            shared_dec(L);
+        } else {
+            dense_ffn(B, il, n);
+            nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, n, st_);
+        }
+    };
+    // A recording holds the scratch's and the state's addresses.  They are the same on every call here, but a window's
+    // halves (shift_rows()) or another layout would hand the same call others: then it is made one by one.
+    uint64_t at = 1469598103934665603ull;
+    for (const void* p : {(const void*) r_, (const void*) xn_, (const void*) xq_, (const void*) xq_short_,
+                          (const void*) ao_, (const void*) fo_, (const void*) h_, (const void*) shortcut_,
+                          (const void*) gdp_q_, (const void*) gdp_k_, (const void*) gdp_v_, (const void*) gdp_gate_,
+                          (const void*) gdp_alpha_, (const void*) gdp_beta_, (const void*) gdp_o_,
+                          (const void*) gdp_out_, (const void*) gdp_conv_, (const void*) xq_hid_,
+                          (const void*) dec_rl_lat_, (const void*) xq_lat_, (const void*) B.conv_state,
+                          (const void*) B.gdp_state, (const void*) h_dec_log_})
+        at = (at ^ (uint64_t) (uintptr_t) p) * 1099511628211ull;
+    if (dec_rec_at_.size() <= (size_t) il) dec_rec_at_.resize((size_t) il + 1, 0);
+    const bool known = !L.heads.empty() && L.heads[0];
+    if (dec_graphs() && (!known || dec_rec_at_[(size_t) il] == at)) {
+        dec_rec_at_[(size_t) il] = at;
+        replay_part(L.heads, 0, front);
+    } else {
+        static const bool dbg = std::getenv("STRATA_NEMO_GRAPH_DEBUG") != nullptr;
+        if (dbg && dec_graphs()) std::fprintf(stderr, "nemo graph: layer %d: other addresses, run one by one\n", il);
+        front();
+    }
+    if (!moe) return;
+    decode_wrote_hc3_ = false;
+    moe_ffn(B, il, n, true);
+    if (!decode_wrote_hc3_) nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, n, st_, h_);
 }
 
 void Nemochonk::layer_tail(Layer&, int, int) {}
@@ -1220,7 +1317,19 @@ bool Nemochonk::gqa_layer_ok(const Layer& L) const {
            kernels::gemm_iq_i8_takes((int) L.d_type, n_ff_expert_);
 }
 
-void Nemochonk::moe_ffn(const Block& B, int il, int n) {
+// Decode's shared expert (ungated squared-ReLU, on the post-mixer normed input).
+void Nemochonk::shared_dec(const Layer& L) {
+    lin(L.sh_up, xn_, h_, 1, xq_);
+    if (float_matrix(L.sh_down.type)) {
+        nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, 1);
+    } else {
+        nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, 1, xq_hid_);
+    }
+}
+
+void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
     Layer& L = layers_[(size_t) il];
     const int pmode = nprof().mode;
     const bool ps = pmode == 1;
@@ -1233,14 +1342,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         dec_w_.resize((size_t) n_used_);
         dec_tmp_.resize(2 * (size_t) n_expert_);
         const double r0 = pmode ? nemo_now_ms() : 0.0;
-        lin(L.sh_up, xn_, h_, 1, xq_);
-        if (float_matrix(L.sh_down.type)) {
-            nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
-            lin(L.sh_down, h_, fo_, 1);
-        } else {
-            nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
-            lin(L.sh_down, h_, fo_, 1, xq_hid_);
-        }
+        if (!shared_done) shared_dec(L);
         const double w0 = pmode ? nemo_now_ms() : 0.0;
         ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "moe ready");
         if (pmode) nemo_prof_add(20, nemo_now_ms() - w0);

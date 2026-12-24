@@ -103,7 +103,11 @@ private:
     }
     BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
-    void moe_ffn(const Block& B, int il, int n);
+    void moe_ffn(const Block& B, int il, int n, bool shared_done = false);
+    void shared_dec(const Layer& L);
+    void layer_head_dec(Layer& L, Block& B, int il);
+    bool dec_graphs() const;
+    std::vector<uint64_t> dec_rec_at_;   ///< per layer: the addresses layer_head_dec()'s recording was made with
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 

@@ -1770,6 +1770,13 @@ protected:
     void* record(F&& work, bool run_if_not = true);
     template <class F>
     void run_direct(F&& work);
+    /// A family's own recording of part of a layer (NemoChonk: a layer's launches up to its router's host work): `work`
+    /// is made a graph in made[key] the first time and launched; where it cannot be (no VRAM), it ran unrecorded.  Either
+    /// way `work`'s launches are on the stream when this returns.  Only for launches that are the same every time
+    /// (no position, no host-chosen arguments); `made` is a layer's heads, so a parked sequence keeps its own.
+    void replay_part(std::vector<void*>& made, size_t key, const std::function<void()>& work);
+    /// Whether replay_part() may record a call of n tokens (opt_.graphs, no dump, no image row, the standard scratch).
+    bool part_graphs(int n) const;
     /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then
     /// drop_recordings()); null when it still has none.  Its graph stays the caller's to destroy.
     void* instantiate(void* graph);
