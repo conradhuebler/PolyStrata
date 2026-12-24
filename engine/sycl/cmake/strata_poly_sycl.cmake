@@ -59,7 +59,7 @@ set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
                   ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                   ${_poly_dir}/src/poly/dflash2_kernels.cpp ${_poly_dir}/src/poly/draft_head_q4.cpp
-                  ${_poly_dir}/src/poly/draft_head_screen.cpp)
+                  ${_poly_dir}/src/poly/draft_head_screen.cpp ${_poly_dir}/src/poly/nemochonk_kernels.cpp)
 # Qwen4's DFlash2 drafter: dflash2.cpp is dflash2_poly.cu's host code over poly_compat (plain C++, as the shared host
 # files are), dflash2_kernels.cpp its kernels
 add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp
@@ -75,7 +75,7 @@ set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/p
                             ${_poly_dir}/src/poly/qwen4.cpp ${_poly_dir}/src/poly/qwen4_qsa.cpp
                             ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
                             ${_poly_dir}/src/poly/draft_head_q4.cpp ${_poly_dir}/src/poly/draft_head_screen.cpp
-                            PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
+                            ${_poly_dir}/src/poly/nemochonk_kernels.cpp PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
@@ -84,7 +84,7 @@ target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
             ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
@@ -98,6 +98,11 @@ if(STRATA_CPU_X86)
   target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
   set_source_files_properties(${_poly_src}/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE ${_poly_src}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
+  # MXFP4 experts on a CPU with AVX-512 VNNI (NemoChonk's), chosen at run time
+  target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/cpu_mxfp4_avx512.cpp)
+  set_source_files_properties(${_poly_src}/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                              "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+  set_property(SOURCE ${_poly_src}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_CPU_MXFP4_AVX512=1)
 endif()
 target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels strata_poly_sycl_gpu strata_spec strata_quant
                       Threads::Threads ${CMAKE_DL_LIBS})
@@ -131,7 +136,7 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec nemochonk)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})

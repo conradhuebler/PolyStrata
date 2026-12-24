@@ -137,7 +137,11 @@ static inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned shift)
     const unsigned long long v = ((unsigned long long) hi << 32) | lo;
     return (unsigned) (((v << (shift & 31)) >> 32) & 0xffffffffu);
 }
-static inline float rsqrtf(float a) { return 1.0f / __builtin_sqrtf(a); }
+// glibc 2.42+ declares C23's rsqrtf in <math.h>: ours keeps its arithmetic under its own name, and calls reach it
+// through the macro (<cmath> comes first, so the macro never meets the library's declaration)
+#include <cmath>
+static inline float strata_compat_rsqrtf(float a) { return 1.0f / __builtin_sqrtf(a); }
+#define rsqrtf strata_compat_rsqrtf
 // __expf, __logf, __sinf, __cosf and sincosf: glibc declares them (<math.h>), and no host file calls them
 static inline int __float2int_rn(float a) { return (int) __builtin_roundf(a); }
 static inline int __float2int_rz(float a) { return (int) a; }

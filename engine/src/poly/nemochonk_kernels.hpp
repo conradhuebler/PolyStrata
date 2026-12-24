@@ -128,4 +128,11 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
             int top_k, int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out,
             float* partial, void* stream);
 
+#if defined(STRATA_GPU_SYCL)
+/// idx_select() with one key a pool: the n_top best-scored of the keys 0 .. pos + row, in the order of their positions
+/// (attend() sums over them, whatever their order); -1 behind them where a row has fewer.
+void idx_topk(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int64_t pos, int rows,
+              void* stream);
+#endif
+
 }  // namespace strata::poly::nemochonk

@@ -2,6 +2,7 @@
 #include "nemochonk.hpp"
 
 #include "cpu_experts.hpp"
+#include "mmq.hpp"
 #include "nemochonk_kernels.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -25,7 +26,7 @@
 #include <thread>
 #include <vector>
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 #include <cuda_runtime.h>
 #endif
 
@@ -126,10 +127,19 @@ int64_t arr_at(const MetaValue* v, int il, const char* what) {
 
 // ---------------------------------------------------------------- geometry / loading
 
+/// Room for a prompt chunk's activations, as i8_quantize_q8() writes them.
+static size_t prompt_xq_bytes(size_t rows, int cols) {
+#if defined(STRATA_GPU_SYCL)
+    return Mmq::q8_bytes((int64_t) rows, cols);
+#else
+    return rows * (size_t) cols * 5 / 4 + 256;
+#endif
+}
+
 void Nemochonk::load_geometry() {
     check_tu_abi("nemochonk");
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    throw std::runtime_error("nemochonk is built for CUDA and HIP in this version");
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("nemochonk is built for CUDA, HIP and SYCL in this version");
 #else
     load_shape();
 
@@ -256,7 +266,7 @@ size_t Nemochonk::recurrent_floats() const {
 void Nemochonk::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 
 void Nemochonk::load_layer(int il) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
     (void) il;
 #else
     Layer& L = layers_[(size_t) il];
@@ -357,8 +367,8 @@ int Nemochonk::widest() const {
 // ---------------------------------------------------------------- caches / state
 
 void Nemochonk::alloc_caches() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    throw std::runtime_error("nemochonk is built for CUDA and HIP in this version");
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("nemochonk is built for CUDA, HIP and SYCL in this version");
 #else
     // GDP state slices in state_ (base allocates and zeroes state_ before calling alloc_caches()).
     size_t off = 0;
@@ -464,8 +474,8 @@ void Nemochonk::alloc_caches() {
         gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
             const size_t chunk = (size_t) kGpuRouteChunk;
-            gqa_xq_in_ = dmalloc(chunk * (size_t) latent_ * 5 / 4 + 256, "nemochonk prompt xq in");
-            gqa_xq_hid_ = dmalloc(chunk * (size_t) n_ff_expert_ * 5 / 4 + 256, "nemochonk prompt xq hid");
+            gqa_xq_in_ = dmalloc(prompt_xq_bytes(chunk, latent_), "nemochonk prompt xq in");
+            gqa_xq_hid_ = dmalloc(prompt_xq_bytes(chunk, n_ff_expert_), "nemochonk prompt xq hid");
             gqa_hid_ = (float*) dmalloc(chunk * (size_t) n_ff_expert_ * sizeof(float), "nemochonk prompt hid");
             gqa_delta_ = (float*) dmalloc(chunk * (size_t) latent_ * sizeof(float), "nemochonk prompt delta");
             gqa_cpu_dev_ =
@@ -536,7 +546,7 @@ void Nemochonk::alloc_caches() {
 }
 
 Nemochonk::~Nemochonk() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     if (moe_ev_) cudaEventDestroy((cudaEvent_t) moe_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
@@ -548,7 +558,7 @@ Nemochonk::~Nemochonk() {
 }
 
 void Nemochonk::assign_scratch() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
 #else
     const size_t n = (size_t) buf_rows_;
     const size_t e = (size_t) n_embd_;
@@ -854,12 +864,17 @@ int Nemochonk::peer_handoff() const {
 }
 
 // STRATA_NEMO_GRAPHS=0: the launches of layer_head_dec()'s front part are made one by one, not replayed.
+// SYCL: never, a command graph has no event that the host can wait for before the whole graph has run.
 bool Nemochonk::dec_graphs() const {
+#if defined(STRATA_GPU_SYCL)
+    return false;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_NEMO_GRAPHS");
         return !(v && v[0] == '0');
     }();
     return on && part_graphs(1);
+#endif
 }
 
 // One token through a recurrent (GDP) layer.  Its launches up to the router's host work (the mixer, the shared expert,
@@ -895,6 +910,9 @@ void Nemochonk::layer_head_dec(Layer& L, Block& B, int il) {
                 ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "router and latent");
+#if defined(STRATA_GPU_SYCL)
+            ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");   // never recorded: dec_graphs()
+#else
             // recorded, the event is one of the graph's nodes that this thread may wait for (external), run again
             // with each launch; unrecorded, it is an ordinary event
             cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
@@ -903,6 +921,7 @@ void Nemochonk::layer_head_dec(Layer& L, Block& B, int il) {
                                         capturing == cudaStreamCaptureStatusActive ? cudaEventRecordExternal
                                                                                    : cudaEventRecordDefault),
                "moe ready");
+#endif
             kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
         }
         gdp_layer(B, il, n);
@@ -1173,6 +1192,15 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
     lin(B.wo_a, att_, ao_, n);
 }
 
+// The idx_top_k_ best keys of score_'s rows, tokens pos, pos + 1, ...
+void Nemochonk::topk(int32_t* sel, int64_t pos, int rows) {
+#if defined(STRATA_GPU_SYCL)
+    nemochonk::idx_topk(score_, opt_.max_context, sel, idx_top_k_, idx_top_k_, pos, rows, st_);
+#else
+    idx_select(score_, opt_.max_context, sel, idx_top_k_, idx_top_k_, 1, pos, rows, st_);
+#endif
+}
+
 // --batch: the rows are one token each of different sequences, each at its own position, in that sequence's caches.
 // The projections and the output projection take all the rows at once; the caches and the attention go row by row.
 void Nemochonk::attn_rows(Block& B, int il, int n) {
@@ -1209,8 +1237,7 @@ void Nemochonk::attn_rows(Block& B, int il, int n) {
             else
                 nemochonk::idx_score_f16(qi, wi, ik, score_, opt_.max_context, idx_dim_, idx_heads_, pos, 1, wscale,
                                          st_);
-            idx_select(score_, opt_.max_context, sel_ + (size_t) i * (size_t) idx_top_k_, idx_top_k_, idx_top_k_, 1,
-                       pos, 1, st_);
+            topk(sel_ + (size_t) i * (size_t) idx_top_k_, pos, 1);
         }
         nemochonk::attend(q_ + (size_t) i * hd, kc, vc, sel_ + (size_t) i * (size_t) idx_top_k_, idx_top_k_,
                           idx_top_k_, dense, pos, 1, n_head_attn_, head_dim_, 1.0f / sqrtf((float) head_dim_),
@@ -1283,8 +1310,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                          opt_.max_context, idx_dim_, idx_heads_, pos + t0, c,
                                          1.0f / sqrtf((float) (idx_dim_ * idx_heads_)), st_);
             }
-            idx_select(score_, opt_.max_context, sel_ + (size_t) t0 * (size_t) idx_top_k_, idx_top_k_,
-                                idx_top_k_, 1, pos + t0, c, st_);
+            topk(sel_ + (size_t) t0 * (size_t) idx_top_k_, pos + t0, c);
             t0 += c;
         }
     }

@@ -93,6 +93,7 @@ private:
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
     void attn_store_only(Block& B, int n, int64_t pos);
+    void topk(int32_t* sel, int64_t pos, int rows);
     void attn_rows(Block& B, int il, int n);
     /// True: step() hands layer_head() rows of other sequences than the bound one (or several), each with its own state.
     bool rows_step(int n) const { return rows_of_ && !(n == 1 && rows_of_[0].seq == bound()); }
