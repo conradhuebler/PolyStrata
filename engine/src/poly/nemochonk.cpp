@@ -1040,7 +1040,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         mark(8);
         return;
     }
-    if (n == 1) {
+    if (n == 1 && !snap_bits_) {   // (a window's half can be one token that leaves its state: conv4_silu() stores it)
         nemochonk::gdp_conv3_silu_decode(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
             B.conv_state + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
