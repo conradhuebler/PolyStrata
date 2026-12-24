@@ -373,7 +373,15 @@ struct Dev {
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
 struct Layer {
     bool moe = false;
-    bool mmq = false;     ///< the card has MMQ tiles for its routed experts' types (Engine::batched())
+    /// It has routed experts in the expert cache (slot): also where an architecture runs them in layer_head()
+    /// and clears moe so the base dispatcher does not run them a second time (NemoChonk).
+    bool moe_cache = false;
+    bool mmq = false;
+    /// NemoChonk-style ungated routed experts: ffn_up_exps + ffn_down_exps only, squared-ReLU activation.
+    bool ungated = false;
+    bool sqrelu = false;
+    /// Expert input/output width when it differs from the model width (0: n_embd_).
+    int exp_embd = 0;
     bool fixed = false;   ///< one token's launches can be recorded and replayed for the next ones (eval()): they
                           ///< are the same for every token, or read the position on the card (Engine::at_)
     Dev attn_norm, ffn_norm;   ///< the norms ahead of the attention and of the FFN
@@ -470,7 +478,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 57;
+constexpr uint32_t kPolyEngineAbiRev = 58;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1681,6 +1689,14 @@ protected:
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
     virtual int default_swaps() const { return 64; }
+    /// True when the architecture runs routed experts inside layer_head()/layer_tail() itself and does not use the
+    /// base MoE dispatcher (NemoChonk's latent/shortcut/ungated experts).
+    virtual bool custom_moe_in_head() const { return false; }
+    /// A layer split's hand-off of one token's rows to the next card, instead of the way through pinned host memory
+    /// (hand_on(): copy, stream sync, host memcpy, copy2): 0 = that way; 1 = a peer copy (copy engine) on this card's
+    /// stream into the next card's r_, which the next card's stream waits for by event; 2 = the same by a copy kernel
+    /// writing to the peer's memory.  Only for n == 1 (hand_peer()).
+    virtual int peer_handoff() const { return 0; }
     /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
     virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
     /// Optional host hook called before layer_head (including when layer_head is graph-replayed).
@@ -1981,6 +1997,8 @@ protected:
     void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
+    /// peer_handoff(): the n == 1 rows of r_ to the next card's r_ (no pinned copy, no host wait); false: hand_on() does it.
+    bool hand_peer(int64_t pos, int n, float* h);
     float* pass_rows(int n);
     /// The carried rows (carry_rows()) of a call's n tokens to h, behind their rows of r_ there, for the next card;
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
@@ -2325,6 +2343,13 @@ protected:
     void* record(F&& work, bool run_if_not = true);
     template <class F>
     void run_direct(F&& work);
+    /// A family's own recording of part of a layer (NemoChonk: a layer's launches up to its router's host work): `work`
+    /// is made a graph in made[key] the first time and launched; where it cannot be (no VRAM), it ran unrecorded.  Either
+    /// way `work`'s launches are on the stream when this returns.  Only for launches that are the same every time
+    /// (no position, no host-chosen arguments); `made` is a layer's heads, so a parked sequence keeps its own.
+    void replay_part(std::vector<void*>& made, size_t key, const std::function<void()>& work);
+    /// Whether replay_part() may record a call of n tokens (opt_.graphs, no dump, no image row, the standard scratch).
+    bool part_graphs(int n) const;
     /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then
     /// drop_recordings()); null when it still has none.  Its graph stays the caller's to destroy.
     void* instantiate(void* graph);
@@ -2889,7 +2914,18 @@ protected:
     const float* pass_ = nullptr;
     int64_t pass_at_ = 0;
     int pass_n_ = 0;                      ///< the rows the card before handed on at pass_ (carry_in())
+    void* pass_ev_ = nullptr;             ///< hand_peer(): marks this card's copy of its rows into the next card's r_
+    void* pass_wait_ = nullptr;           ///< set by the card before: run() makes its stream wait for this event, not copy pass_
+    int peer_state_ = 0;                  ///< hand_peer(): 0 not tried, 1 peer access to the next card, -1 none
     float* h_pass_ = nullptr;             ///< pinned; h_pass_rows_ tokens' rows
+    /// STRATA_POLY_PREFILL_PIPE=1 (a layer split, opt-in): read()'s calls go through the cards as a pipeline, each card on a
+    /// thread of its own (StagePipe): card k runs call i while card k+1 runs call i-1.  no_chain_: this card's eval() hands
+    /// its rows to a buffer and does not call the next card's.
+    bool no_chain_ = false;
+    static bool prefill_pipe_on();
+    void hand_off(int n, float* h);
+    void save_raw_state_local(uint8_t* dst);   ///< save_raw_state() of this card's part only
+    struct StagePipe;
     int h_pass_rows_ = 0;
     mutable Stats all_stats_;             ///< stats() of every card's engine together
     double node_share_ = 0;

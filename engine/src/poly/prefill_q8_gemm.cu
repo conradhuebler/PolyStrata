@@ -1230,8 +1230,9 @@ bool pick_use_128(int64_t ntok, int tiles_128, int sm_count, int max_smem_optin,
     if (hint == TileHint::Tile64) return false;
     if (hint == TileHint::Tile128) return true;
     const int tok_128 = static_cast<int>((ntok + 127) / 128);
-    // 128x128 runs 1 CTA/SM (512 threads, 2x activation reuse); engage when grid fills >= 4 waves on this GPU.
-    return (ntok >= 256 && tiles_128 >= 16 && tok_128 * tiles_128 >= 4 * sm_count);
+    // 128x128 runs 1 CTA/SM (512 threads, 2x activation reuse); engage when the grid fills >= STRATA_Q8_WAVES waves (default 1; was 4: RTX A4500, Nano prefill with the card pipe 3662 -> 3682 tok/s, n=5, bit-identical).
+    static const int waves = [] { const char* v = std::getenv("STRATA_Q8_WAVES"); return v ? std::atoi(v) : 1; }();
+    return (ntok >= 256 && tiles_128 >= 16 && tok_128 * tiles_128 >= waves * sm_count);
 }
 
 }  // namespace
