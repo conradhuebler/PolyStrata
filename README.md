@@ -1,5 +1,14 @@
 <h1 align="center">PolyStrata</h1>
 
+<blockquote>
+<b>This is a personal fork with AI-written performance experiments (Mistral 5 Nano, Kolibri, Ornith on four RTX A4500).</b>
+The code on the branch <code>nano-handoff</code> was written by an AI coding agent and is <b>not human-reviewed</b>;
+it was tested only for building, running and a few self-tests, on one Linux/CUDA machine. No output quality was judged,
+and several results have small sample sizes. This is not an official PolyStrata release and has not been offered upstream.
+See <a href="FORK-NOTES.md">FORK-NOTES.md</a> for what was measured, what was not, and the known problems.
+</blockquote>
+
+
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)
 
 <p align="center"><b>Run large AI models on your own PC</b><br>
