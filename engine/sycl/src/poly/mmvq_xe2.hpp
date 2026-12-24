@@ -32,6 +32,28 @@ struct KProduct {
 };
 bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
 
+/// RMS norms of rows of 2560 values (Kolibri 1), a launch for a chain of them; null pointers leave a step out:
+/// v = x, or with experts acc + sum of wts[k] x[k] over `used` rows; with w1, v = r + norm(v) w1, stored to r; else with
+/// `r` alone v = r (+ x, stored to r); then with y, y = norm(v) w2 and its Q8_1 blocks.  The bits of rms_norm(),
+/// moe_sum(), axpy() and native_add_rms_norm_q8_1(), but for one Q8_1 code in some 70 million, a step beside.
+struct NormChain {
+    const float* x = nullptr;
+    const float* wts = nullptr;
+    const float* acc = nullptr;
+    int used = 0;
+    const float* w1 = nullptr;
+    float* r = nullptr;
+    const float* w2 = nullptr;
+    float* y = nullptr;
+    void* yq = nullptr;
+    int rows = 1;
+    float eps = 0;
+};
+bool norm_chain(sycl::queue& q, const NormChain& c, int n);
+
+/// y = W x for an F32 matrix of 2560 inputs (Kolibri 1's router), gemv_f32()'s bits.
+bool gemv_f32_2560(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out);
+
 /// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs rounded to 8 bits.  Whether they take rows
 /// of K values in the room xq: the rows' writers (nemochonk_kernels.cpp) and mxfp4_grouped() ask the same.
 /// STRATA_SYCL_XE2_PROMPT=0: never.

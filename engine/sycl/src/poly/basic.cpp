@@ -4,16 +4,19 @@
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
 #include "attend_xe2.hpp"
+#include "mmvq_xe2.hpp"
 #include "dev.hpp"
 #include "xe.hpp"
 #include "q4_split_view.hpp"
 
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
+#include <type_traits>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -279,6 +282,8 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
         if (pick && n_out >= 2048 && gemv_sg_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream)) return;
         return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
     }
+    if constexpr (std::is_same_v<W, float>)
+        if (rows == 1 && rows_per_x == n_out && kernels::xe2::gemv_f32_2560(strata::sycl_dev::q(stream).q, w, x, y, n_in, n_out)) return;
     if (rows == 1 && (n_out >= 256 || !pick) &&
         gemv_sg(w, (const W*) nullptr, x, y, (float*) nullptr, n_in, n_out, 0, rows_per_x, 1, stream))
         return;
@@ -454,6 +459,35 @@ void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float
     });
 }
 
+// swiglu_clamp() and its values' quantization in one launch, the bytes of the two
+void swiglu_clamp_q8(const float* gate, const float* up, void* q8, int n, float limit, void* stream) {
+    if (n <= 0 || n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8: requires n % 32 == 0");
+    struct QB {
+        sycl::half2 ds;
+        int8_t qs[32];
+    };
+    QB* y = (QB*) q8;
+    q(stream).parallel_for(grid(groups(size_t(n), 128), 1, 1, 128), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const int i = int(it.get_global_id(2));
+        if (i >= n) return;   // whole sub-groups
+        const float g = sycl::fmin(gate[i], limit);
+        const float u = sycl::fmin(sycl::fmax(up[i], -limit), limit);
+        const float h = g / (1.0f + sycl::exp(-g)) * u;
+        const float amax = warp_max(sycl::fabs(h));
+        const float sum = warp_sum(h);
+        constexpr float kHalfMax = 65504.0f;
+        const auto finite = [](float v) { return sycl::fabs(v) > kHalfMax ? sycl::copysign(kHalfMax, v) : v; };
+        const float d = finite(amax / 127.0f);
+        int8_t qv = 0;
+        if (amax != 0.0f) {
+            const float rr = sycl::round(h / d);
+            qv = (int8_t) (rr > 127.0f ? 127.0f : rr < -127.0f ? -127.0f : rr);
+        }
+        y[i >> 5].qs[i & 31] = qv;
+        if ((i & 31) == 0) y[i >> 5].ds = sycl::half2(sycl::half(finite(d)), sycl::half(finite(sum)));
+    });
+}
+
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
     q(stream).parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) { acc[i] = add ? acc[i] + x[i] * a : x[i] * a; });
 }
@@ -541,6 +575,70 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
             yr[i] = i < half ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta) : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
         }
     });
+}
+
+// One launch for head_norm_rope() of the queries into qy and of the keys, whose values go to the cache as store_f16_at()
+// puts them, and store_f16_at() of the values: their bits.  at[0] is the first token's row, at[1] its turn.
+void attn_norm_store(const float* qx, const float* wq, float* qy, const float* kx, const float* wk, uint16_t* kc,
+                     const float* vx, uint16_t* vc, int dim, int n_head, int n_kv, int n_rot, float theta_scale, int rows,
+                     float eps, const long long* at, int ring, void* stream) {
+    const int threads = dim >= 256 ? 256 : 128, width = n_kv * dim, heads = rows * (n_head + n_kv);
+    const auto place = [=](int tok) {
+        const long long row = at[0] + tok;
+        return size_t(ring > 0 ? row % ring : row) * width;
+    };
+    with_local(stream, grid(heads + groups(size_t(rows) * width, threads), 1, 1, threads), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        if (c.bx() >= heads) {
+            const int i = (c.bx() - heads) * threads + c.tx();
+            if (i < rows * width) vc[place(i / width) + i % width] = float_to_half(vx[i]);
+            return;
+        }
+        const bool key = c.bx() >= rows * n_head;
+        const int hd = key ? c.bx() - rows * n_head : c.bx(), tok = hd / (key ? n_kv : n_head);
+        const float* xr = (key ? kx : qx) + size_t(hd) * dim;
+        const float* w = key ? wk : wq;
+        float ss = 0.0f;
+        for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
+        ss = block_sum(ss, part, it, c.dx());
+        const float scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
+        const float p = float(at[1] + tok);
+        const int half = n_rot / 2;
+        uint16_t* kr = kc + (key ? place(tok) + size_t(hd % n_kv) * dim : 0);
+        for (int i = c.tx(); i < dim; i += c.dx()) {
+            float y;
+            if (i >= n_rot) {
+                y = w ? xr[i] * scale * w[i] : xr[i] * scale;
+            } else {
+                const int j = i < half ? i : i - half;
+                const float theta = p * sycl::pow(theta_scale, float(j));
+                const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
+                const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+                y = i < half ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta) : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
+            }
+            if (key) kr[i] = float_to_half(y);
+            else qy[size_t(hd) * dim + i] = y;
+        }
+    });
+}
+
+// the two chains are ESIMD on Battlemage (mmvq_xe2.cpp), elsewhere the launches they stand for
+void norm_add_norm_q8(const float* x, const float* w1, float* r, const float* w2, float* y, void* yq, float* tmp, int n,
+                      int rows, float eps, void* stream) {
+    kernels::xe2::NormChain c;
+    c.x = x, c.w1 = w1, c.r = r, c.w2 = w2, c.y = y, c.yq = yq, c.rows = rows, c.eps = eps;
+    if (kernels::xe2::norm_chain(strata::sycl_dev::q(stream).q, c, n)) return;
+    rms_norm(x, w1, tmp, n, rows, eps, stream);
+    kernels::native_add_rms_norm_q8_1(r, tmp, w2, y, yq, n, rows, eps, sum_threads(n), stream);
+}
+void moe_sum_norm_add(const float* x, const float* wts, float* acc, const float* w, float* r, float* tmp, int n, int n_used,
+                      int rows, float eps, void* stream) {
+    kernels::xe2::NormChain c;
+    c.x = x, c.wts = wts, c.acc = acc, c.used = n_used, c.w1 = w, c.r = r, c.rows = rows, c.eps = eps;
+    if (kernels::xe2::norm_chain(strata::sycl_dev::q(stream).q, c, n)) return;
+    moe_sum(x, wts, acc, n, n_used, rows, stream);
+    rms_norm(acc, w, tmp, n, rows, eps, stream);
+    axpy(tmp, 1.0f, r, rows * n, true, stream);
 }
 
 // ---- sampling

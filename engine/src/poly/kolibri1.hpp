@@ -40,6 +40,10 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
+#if defined(STRATA_GPU_SYCL)
+    bool moe_sum_later(int n) const override { return fused_ && n >= 1 && n < 32 && whole_rec_ && !bell_ && !rows_of_; }
+    bool fused_ = false;   ///< a decoded token's small kernels in one launch where they follow each other
+#endif
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;

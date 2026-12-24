@@ -258,6 +258,21 @@ void scale_expert_rows(const float* gate_up, float* out, int n, int rows, const 
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
+#if defined(STRATA_GPU_SYCL)
+/// Launches of a decoded token in one, each with the bits of those it replaces (src/poly/basic.cpp):
+/// swiglu_clamp() and native_quantize_q8_1() of its n values;
+void swiglu_clamp_q8(const float* gate, const float* up, void* q8, int n, float limit, void* stream);
+/// head_norm_rope() of the queries, of the keys straight into an fp16 cache, store_f16_at() of the values;
+void attn_norm_store(const float* qx, const float* wq, float* qy, const float* kx, const float* wk, uint16_t* kc,
+                     const float* vx, uint16_t* vc, int dim, int n_head, int n_kv, int n_rot, float theta_scale, int rows,
+                     float eps, const long long* at, int ring, void* stream);
+/// rms_norm() of x, native_add_rms_norm_q8_1() of r plus that (tmp: room for x's norm, not always written);
+void norm_add_norm_q8(const float* x, const float* w1, float* r, const float* w2, float* y, void* yq, float* tmp, int n,
+                      int rows, float eps, void* stream);
+/// moe_sum() onto acc, whose rms_norm() is added to r; acc and tmp are not to be read after it.
+void moe_sum_norm_add(const float* x, const float* wts, float* acc, const float* w, float* r, float* tmp, int n, int n_used,
+                      int rows, float eps, void* stream);
+#endif
 #if !defined(STRATA_GPU_METAL)
 /// swiglu_clamp_rows fused with Q8_1 quantization directly into q8 (requires n % 32 == 0, bitwise native_quantize_q8_1).
 void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,

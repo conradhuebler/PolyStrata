@@ -19227,6 +19227,14 @@ void Engine::dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, co
 #else
     (void) n_in;
     lin_pair(gate, up, x, g_, u_, n, xq_is_half ? nullptr : xq);
+#if defined(STRATA_GPU_SYCL)
+    if (!gelu && swiglu_q8_ && !opt_.dump && n < kStageRows && n_ff % 32 == 0 && down.type != kTypeF32 && down.type != kTypeBF16 &&
+        kernels::native_mmvq_supported((int) down.type)) {
+        swiglu_clamp_q8(g_, u_, q8_, n * n_ff, eff_clamp, st_);
+        lin(down, h_, y, n, q8_);
+        return;
+    }
+#endif
     if (gelu) geglu(g_, u_, h_, n * n_ff, st_);
     else swiglu_clamp(g_, u_, h_, n * n_ff, eff_clamp, st_);
     lin(down, h_, y, n);

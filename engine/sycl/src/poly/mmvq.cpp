@@ -1047,6 +1047,11 @@ void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float*
     if (rows < 1) return;
     if (threads != 128 && threads != 256 && threads != 512 && threads != 1024)
         throw std::invalid_argument("native_add_rms_norm_q8_1: 128, 256, 512 or 1024 threads");
+    if (threads == 1024 && y && y_q8_1) {
+        xe2::NormChain c;
+        c.x = add, c.r = x, c.w2 = w, c.y = y, c.yq = y_q8_1, c.rows = rows, c.eps = eps;
+        if (xe2::norm_chain(q(stream).q, c, n)) return;
+    }
     auto* yq = static_cast<block_q8_1*>(y_q8_1);
     const int block = std::max(threads, std::min(1024, n));
     const int sum_n = threads;

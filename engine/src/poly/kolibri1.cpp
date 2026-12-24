@@ -130,6 +130,13 @@ void Kolibri1::load_layer(int il) {
 // --kv q8_0 a row is its codes and, in a second array, an fp16 scale a 32-value block (store_q8); the rings, one
 // block for the whole model as the fp16 ones are, take two arrays for that.
 void Kolibri1::alloc_caches() {
+#if defined(STRATA_GPU_SYCL)
+    fused_ = !opt_.dump && [] {   // STRATA_SYCL_KOLIBRI_FUSED=0: a decoded token's small kernels are launches of their own
+        const char* v = std::getenv("STRATA_SYCL_KOLIBRI_FUSED");
+        return !(v && v[0] == '0');
+    }();
+    swiglu_q8_ = fused_;
+#endif
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
     int n_swa = 0;
@@ -466,7 +473,19 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
     const float scale = 1.f / std::sqrt((float) head_dim_);   // llama.cpp's kq_scale
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
     const long long* rot = at ? at + 1 : nullptr;   // and the turn each of them is given, read there too
-    {
+    bool stored = false;
+#if defined(STRATA_GPU_SYCL)
+    if (fused_ && at && !q8() && !xq_is_half && n < kStageRows) {
+        SameX same(*this);
+        lin(B.wq, xn_, qraw_, n, xq_in);
+        lin(B.wk, xn_, kraw_, n, xq_in);
+        lin(B.wv, xn_, v_, n, xq_in);
+        attn_norm_store(qraw_, fp(B.q_norm), q_, kraw_, fp(B.k_norm), B.keys, v_, B.vals, head_dim_, n_head_, n_kv_, B.n_rot,
+                        theta_scale_, n, rms_eps_, at, B.swa ? ring_ : 0, st_);
+        stored = true;
+    }
+#endif
+    if (!stored) {
         SameX same(*this);
         if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
         else lin(B.wq, xn_, qraw_, n, xq_in);
@@ -481,7 +500,8 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
                                              // and keys have no turn there either (n_rot is 0)
     }
     const bool is_q8 = q8();
-    if (is_q8) {
+    if (stored) {
+    } else if (is_q8) {
         store_q8(k_, B.k_codes, B.k_scales, B, pos, n);
         store_q8(v_, B.v_codes, B.v_scales, B, pos, n);
     } else {
@@ -575,6 +595,14 @@ void Kolibri1::layer_head(Layer& L, int il, int n) {
         dbg("attn_in", il, xn_, n_embd_);
         attn(blocks_[(size_t) il], pos_, n, attn_xq, attn_half);
     }
+#if defined(STRATA_GPU_SYCL)
+    if (fused_ && !batched(L, n)) {
+        hip_xn_f16_rows_ = 0;
+        norm_add_norm_q8(ao_, fp(blocks_[(size_t) il].post_attn), r_, fp(L.ffn_norm), xn_, xq_, cur_, n_embd_, n, rms_eps_, st_);
+        moe_router(L, n);
+        return;
+    }
+#endif
     rms_norm(ao_, fp(blocks_[(size_t) il].post_attn), cur_, n_embd_, n, rms_eps_, st_);
     dbg("attn", il, cur_, n_embd_);
     // the sandwich norm the attention's output has joined the residual under
@@ -603,6 +631,15 @@ void Kolibri1::layer_head(Layer& L, int il, int n) {
 
 // The shared expert's output and the routed experts' sum, normed, go into the residual.
 void Kolibri1::layer_tail(Layer&, int il, int n) {
+#if defined(STRATA_GPU_SYCL)
+    if (moe_left_) {   // moe_sum_later(): the experts' sum is still to come
+        moe_left_ = false;
+        if (moe_left_scale_) expert_weights(d_wts_, moe_left_scale_, d_ids_, n * n_used_, st_);
+        moe_left_scale_ = nullptr;
+        moe_sum_norm_add(d_, d_wts_, fo_, fp(blocks_[(size_t) il].post_ffn), r_, cur_, n_embd_, n_used_, n, rms_eps_, st_);
+        return;
+    }
+#endif
     rms_norm(fo_, fp(blocks_[(size_t) il].post_ffn), cur_, n_embd_, n, rms_eps_, st_);
     axpy(cur_, 1.f, r_, n * n_embd_, true, st_);
 }
