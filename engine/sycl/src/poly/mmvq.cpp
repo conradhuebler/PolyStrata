@@ -578,8 +578,10 @@ template <> struct Fmt<42> {
     static float lane(const uint8_t* b, int s, const block_q8_1* y, const uint32_t* tab) { return dot(load(b, s, tab), y); }
 };
 
-// One row a sub-group; `cols` input columns (Q8_1, n_in / 32 blocks each) into y (n_out a column).
-template <int TYPE>
+// One row a sub-group; `cols` input columns (Q8_1, n_in / 32 blocks each) into y (n_out a column).  NC: the columns the
+// kernel has code for.  A decoded token's one column has kernels of its own (NC 1, `cols` not read): the same sums and
+// bits, and on an Arc Pro B70 a 3072-input Q8_0 product took 128 us where the kernel for 1 to 8 columns took 154.
+template <int TYPE, int NC = MAX_COLS>
 inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, int n_out, int cols, int row,
                     size_t x_col_blocks, const uint32_t* tab) {
     using F = Fmt<TYPE>;
@@ -587,6 +589,14 @@ inline void row_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, i
     const int lane = lane_id();
     const int nb = n_in / F::QK, s = lane % F::LPB;
     const uint8_t* wr = w + size_t(row) * size_t(nb) * F::BYTES;
+    if constexpr (NC == 1) {
+        float one = 0.0f;
+        for (int b = lane / F::LPB; b < nb; b += STEP)
+            one += F::dot(F::load(wr + size_t(b) * F::BYTES, s, tab), x + size_t(b) * XB);
+        one = warp_sum(one);
+        if (lane == 0) y[row] = one;
+        return;
+    }
     float acc[MAX_COLS] = {};
     for (int b = lane / F::LPB; b < nb; b += STEP) {
         // the block's share decoded once for all the columns (each column's sum the bits of its own lane())
@@ -623,7 +633,7 @@ inline int rows_per_sg(int n_in) { return n_in <= 1024 ? 4 : 1; }
 
 // row_dot() on RPS rows r0.. at once, their loads one after the other: each row's sums are row_dot()'s (the same
 // blocks, lanes and order), so the bits are the same.
-template <int TYPE, int RPS>
+template <int TYPE, int RPS, int NC = MAX_COLS>
 inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, int n_out, int cols, int r0,
                      size_t x_col_blocks, const uint32_t* tab) {
     using F = Fmt<TYPE>;
@@ -632,6 +642,22 @@ inline void rows_dot(const uint8_t* w, const block_q8_1* x, float* y, int n_in, 
     const int nb = n_in / F::QK, s = lane % F::LPB;
     const size_t row_bytes = size_t(nb) * F::BYTES;
     const uint8_t* wr = w + size_t(r0) * row_bytes;
+    if constexpr (NC == 1) {
+        float one[RPS] = {};
+        for (int b = lane / F::LPB; b < nb; b += STEP) {
+            typename F::W wv[RPS];
+#pragma unroll
+            for (int r = 0; r < RPS; ++r) wv[r] = F::load(wr + size_t(r) * row_bytes + size_t(b) * F::BYTES, s, tab);
+#pragma unroll
+            for (int r = 0; r < RPS; ++r) one[r] += F::dot(wv[r], x + size_t(b) * XB);
+        }
+#pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            const float sum = warp_sum(one[r]);
+            if (lane == 0) y[r0 + r] = sum;
+        }
+        return;
+    }
     float acc[RPS][MAX_COLS] = {};
     for (int b = lane / F::LPB; b < nb; b += STEP) {
         typename F::W wv[RPS];
@@ -692,6 +718,13 @@ template <int TYPE> void launch(const void* w, const void* x, float* y, int n_in
     if (const int dr = dense_rows(n_in, n_out, cols)) {
         auto go = [&](auto rc) {
             constexpr int RPS = decltype(rc)::value, per_wg = ROWS * RPS;
+            if (cols == 1) {
+                run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+                    const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * RPS;
+                    if (r0 < n_out) rows_dot<TYPE, RPS, 1>(wb, xb, y, n_in, n_out, 1, r0, xcb, tab);
+                });
+                return;
+            }
             run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
                 const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * RPS;
                 if (r0 < n_out) rows_dot<TYPE, RPS>(wb, xb, y, n_in, n_out, cols, r0, xcb, tab);
@@ -703,6 +736,13 @@ template <int TYPE> void launch(const void* w, const void* x, float* y, int n_in
         return;
     }
     const int rps = rows_per_sg(n_in), per_wg = ROWS * rps;
+    if (cols == 1) {
+        run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
+            const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
+            for (int row = r0; row < r0 + rps && row < n_out; ++row) row_dot<TYPE, 1>(wb, xb, y, n_in, n_out, 1, row, xcb, tab);
+        });
+        return;
+    }
     run<TYPE>(qq, (n_out + per_wg - 1) / per_wg, 1, [=](const sycl::nd_item<3>& it, const uint32_t* tab) {
         const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
         for (int row = r0; row < r0 + rps && row < n_out; ++row) row_dot<TYPE>(wb, xb, y, n_in, n_out, cols, row, xcb, tab);
@@ -733,7 +773,7 @@ template <int TYPE> void launch_ids(const Mats& m, int count, int n_in, int n_ou
                 const int j = (int) it.get_group(1);
                 const auto* w = static_cast<const uint8_t*>(m.table[m.ids[j]]) + m.offset;
                 const auto* x = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
-                if (r0 < n_out) rows_dot<TYPE, RPS>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, r0, 0, tab);
+                if (r0 < n_out) rows_dot<TYPE, RPS, 1>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, r0, 0, tab);
             });
             return;
         }
@@ -745,7 +785,7 @@ template <int TYPE> void launch_ids(const Mats& m, int count, int n_in, int n_ou
         const auto* w = static_cast<const uint8_t*>(m.table[m.ids[j]]) + m.offset;
         const auto* x = reinterpret_cast<const block_q8_1*>(m.x + size_t(j / m.x_every) * m.x_stride);
         for (int row = r0; row < r0 + rps && row < n_out; ++row)
-            row_dot<TYPE>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, row, 0, tab);
+            row_dot<TYPE, 1>(w, x, m.y + size_t(j) * m.y_stride, n_in, n_out, 1, row, 0, tab);
     });
 }
 // A verify window's (row, expert) pairs grouped by expert, as CUDA's IdsGroups (MmvqIds::group_buf): group g is
@@ -922,7 +962,7 @@ template <int TYPE> void launch_slots(const SlotMats& m, int count, int n_in, in
         const int r0 = (int(it.get_group(2)) * ROWS + int(it.get_local_id(1))) * rps;
         const int j = (int) it.get_group(1);
         for (int row = r0; row < r0 + rps && row < n_out; ++row)
-            row_dot<TYPE>(static_cast<const uint8_t*>(m.w[j]), static_cast<const block_q8_1*>(m.x[j]), m.y[j], n_in, n_out,
+            row_dot<TYPE, 1>(static_cast<const uint8_t*>(m.w[j]), static_cast<const block_q8_1*>(m.x[j]), m.y[j], n_in, n_out,
                           1, row, 0, tab);
     });
 }
@@ -1146,9 +1186,9 @@ struct ManyArgs {
     float* y[kManyMost];
     int n_out[kManyMost], type[kManyMost], wg0[kManyMost + 1], count;
 };
-template <int TYPE>
+template <int TYPE, int NC>
 inline void many_row(const ManyArgs& a, int k, int n_in, int cols, int r0) {
-    rows_dot<TYPE, 1>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], cols, r0, size_t(n_in / 32), nullptr);
+    rows_dot<TYPE, 1, NC>(a.w[k], a.x[k], a.y[k], n_in, a.n_out[k], cols, r0, size_t(n_in / 32), nullptr);
 }
 // `cols` columns of each input (a verify window's rows, back to back), each column's sums the bits launch<T>() gives
 // it alone with that many columns (rows_dot: the same blocks, lanes and order whatever rows a sub-group takes)
@@ -1164,21 +1204,26 @@ void many_launch(const int* types, bool one_type, const NativeMmvqMany& m, int n
         check(a.type[i], n_in, a.n_out[i]);
         a.wg0[i + 1] = a.wg0[i] + (a.n_out[i] + ROWS - 1) / ROWS;
     }
-    q(stream).parallel_for(grid(a.wg0[a.count], 1, 1, WARP, ROWS), [=](sycl::nd_item<3> it) STRATA_SG32 {
-        const int g = int(it.get_group(2));
-        int k = 0;
-        while (k + 1 < a.count && g >= a.wg0[k + 1]) ++k;
-        const int r0 = (g - a.wg0[k]) * ROWS + int(it.get_local_id(1));
-        if (r0 >= a.n_out[k]) return;
-        switch (a.type[k]) {
-            case 8: many_row<8>(a, k, n_in, cols, r0); break;
-            case 10: many_row<10>(a, k, n_in, cols, r0); break;
-            case 11: many_row<11>(a, k, n_in, cols, r0); break;
-            case 12: many_row<12>(a, k, n_in, cols, r0); break;
-            case 13: many_row<13>(a, k, n_in, cols, r0); break;
-            default: many_row<14>(a, k, n_in, cols, r0); break;
-        }
-    });
+    auto go = [&](auto nc) {
+        constexpr int NC = decltype(nc)::value;
+        q(stream).parallel_for(grid(a.wg0[a.count], 1, 1, WARP, ROWS), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const int g = int(it.get_group(2));
+            int k = 0;
+            while (k + 1 < a.count && g >= a.wg0[k + 1]) ++k;
+            const int r0 = (g - a.wg0[k]) * ROWS + int(it.get_local_id(1));
+            if (r0 >= a.n_out[k]) return;
+            switch (a.type[k]) {
+                case 8: many_row<8, NC>(a, k, n_in, cols, r0); break;
+                case 10: many_row<10, NC>(a, k, n_in, cols, r0); break;
+                case 11: many_row<11, NC>(a, k, n_in, cols, r0); break;
+                case 12: many_row<12, NC>(a, k, n_in, cols, r0); break;
+                case 13: many_row<13, NC>(a, k, n_in, cols, r0); break;
+                default: many_row<14, NC>(a, k, n_in, cols, r0); break;
+            }
+        });
+    };
+    if (cols == 1) go(std::integral_constant<int, 1>{});
+    else go(std::integral_constant<int, MAX_COLS>{});
 }
 }  // namespace
 
