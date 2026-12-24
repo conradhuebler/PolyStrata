@@ -159,7 +159,11 @@ private:
     std::vector<CpuExpert> dec_cpu_;
 
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
+#if defined(STRATA_GPU_SYCL)
+    static constexpr int kGpuRouteChunk = 2048;
+#else
     static constexpr int kGpuRouteChunk = 512;
+#endif
     struct PromptGroup {
         int e;
         int start;
