@@ -553,7 +553,16 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             const float* x = logits + size_t(c.bx()) * n;
             float* pp = part.get_multi_ptr<sycl::access::decorated::no>().get();
             float m = -std::numeric_limits<float>::infinity();
-            for (int i = c.tx(); i < n; i += c.dx()) m = sycl::fmax(m, x[i]);
+            // eight loads in flight a thread: one at a time, both scans mostly waited for memory
+            int i = c.tx();
+            for (; i + 7 * c.dx() < n; i += 8 * c.dx()) {
+                float v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) v[k] = x[i + k * c.dx()];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) m = sycl::fmax(m, v[k]);
+            }
+            for (; i < n; i += c.dx()) m = sycl::fmax(m, x[i]);
             m = warp_max(m);
             if ((c.tx() & 31) == 0) pp[c.tx() >> 5] = m;
             sync_block(it);
@@ -562,11 +571,18 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             sync_block(it);
             int best = n;
             float sum = 0.0f;
-            for (int i = c.tx(); i < n; i += c.dx()) {
-                const float v = x[i];
-                if (v == m) best = sycl::min(best, i);
+            const auto take = [&](float v, int at) {
+                if (v == m) best = sycl::min(best, at);
                 if (v - m > -20.0f) sum += sycl::exp(v - m);
+            };
+            for (i = c.tx(); i + 7 * c.dx() < n; i += 8 * c.dx()) {
+                float v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) v[k] = x[i + k * c.dx()];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) take(v[k], i + k * c.dx());
             }
+            for (; i < n; i += c.dx()) take(x[i], i);
             for (int o = WARP / 2; o > 0; o >>= 1) best = sycl::min(best, shfl_xor(best, o));
             if ((c.tx() & 31) == 0) first[c.tx() >> 5] = best;
             sum = block_sum(sum, pp, it, c.dx());
