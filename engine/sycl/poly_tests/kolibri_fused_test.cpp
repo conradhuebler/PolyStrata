@@ -62,7 +62,7 @@ int main() {
     const float eps = 1e-6f;
     float *x = buf(3 * 6144, 2.0f), *x2 = buf(3 * 6144, 1.0f), *w1 = buf(n, 1.0f), *w2 = buf(n, 1.0f), *r = buf(3 * n, 3.0f), *y = buf(3 * 6144, 1.0f), *tmp = buf(3 * 6144, 1.0f);
     float *ex = buf(3 * used * n, 0.5f), *wts = buf(3 * used, 0.5f), *acc = buf(3 * n, 1.0f), *kx = buf(3 * 512, 1.0f), *vx = buf(3 * 512, 1.0f), *ky = buf(3 * 512, 1.0f);
-    float *mat = buf(size_t(n) * 384, 0.05f), *out = buf(384, 1.0f);
+    float *mat = buf(size_t(n) * 384, 0.05f), *out = buf(4 * 384, 1.0f);
     auto* xq = sycl::malloc_device<uint8_t>(3 * 6144 / 32 * 36, q);
     q.memset(xq, 0, 3 * 6144 / 32 * 36).wait();
     const int cap = 600;
@@ -116,8 +116,14 @@ int main() {
         ++checks, bad += !ok;
         std::printf("%-44s %6zu bytes differ  %s\n", "norm, rounding, 3000 rows", diff, ok ? "ok" : "FAIL");
     }
-    both("router product", {{out, 384 * 4}}, [&] { xe2::on() = true; gemv_f32(mat, x, out, n, 384, 384, 1, nullptr); },
-         [&] { xe2::on() = false; gemv_f32(mat, x, out, n, 384, 384, 1, nullptr); xe2::on() = true; });
+    float* many = buf(size_t(4) * n, 1.0f);
+    for (int in : {n, 2048})   // Ornith's router has 2048 inputs and 256 outputs
+        for (int rows : {1, 2, 4}) {
+            const int to = in == n ? 384 : 256;
+            const std::string what = "router product, " + std::to_string(in) + " inputs, " + std::to_string(rows) + " rows";
+            both(what.c_str(), {{out, size_t(to) * rows * 4}}, [&] { xe2::on() = true; gemv_f32(mat, many, out, in, to, to, rows, nullptr); },
+                 [&] { xe2::on() = false; gemv_f32(mat, many, out, in, to, to, rows, nullptr); xe2::on() = true; });
+        }
     std::printf("kolibri_fused_test: %d checks, %d failed\n", checks, bad);
     return bad != 0;
 }

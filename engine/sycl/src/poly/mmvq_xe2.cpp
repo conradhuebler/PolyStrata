@@ -475,26 +475,27 @@ template <int TY, int PB, int ROWS> void k_launch(sycl::queue& q, const KProduct
                    [k = KKernel<TY, PB, ROWS>{p, n_in / 256, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
 }
 
-// ---- F32, 2560 inputs: gemv_sg_nw()'s sums (basic.cpp), of 1,024 threads an output.  Thread i's sum is of values i,
-// 1024 + i and 2048 + i; each sub-group's 32 are then added as warp_sum() does, sub-group 0 first.
-struct F32Kernel {
-    static constexpr int N = 2560, R = 2, B = 128;
+// ---- F32, 2560 or 2048 inputs: gemv_sg_nw()'s sums (basic.cpp), of TH = 1,024 or 512 threads an output.  Thread i's sum
+// is of values i, TH + i, 2 TH + i ..; each sub-group's 32 are then added as warp_sum() does, sub-group 0 first.
+template <int N, int TH> struct F32Kernel {
+    static constexpr int R = 2, B = 128;
     const float *w, *x;
     float* y;
-    int threads;
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
-        const int t = int(it.get_global_id(0));
+    int threads;   // a token
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_FUNCTION {
+        const int t = int(it.get_global_id(1)), tok = int(it.get_group(0));
         if (t >= threads) return;
         const float* wr = w + size_t(t) * R * N;
+        const float* xr = x + size_t(tok) * N;
         constexpr es::properties near{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
         unroll<R * N / 64>([&](auto i) XE_AI { es::prefetch<int, 64>(reinterpret_cast<const int*>(wr + 64 * i), near); });
         simd<float, R> s = 0.0f;
-        unroll<1024 / B>([&](auto b) XE_AI {
-            constexpr int at = B * decltype(b)::value, terms = at < N - 2048 ? 3 : 2;
+        unroll<TH / B>([&](auto b) XE_AI {
+            constexpr int at = B * decltype(b)::value, terms = (N - at + TH - 1) / TH;
             simd<float, B> acc[R];
             unroll<terms>([&](auto k) XE_AI {
-                constexpr int o = at + 1024 * decltype(k)::value;
-                simd<float, B> xv = es::block_load<float, B>(x + o, es::properties{es::alignment<8>});
+                constexpr int o = at + TH * decltype(k)::value;
+                simd<float, B> xv = es::block_load<float, B>(xr + o, es::properties{es::alignment<8>});
                 unroll<R>([&](auto r) XE_AI {
                     simd<float, B> wv = es::block_load<float, B>(wr + r * N + o, es::properties{es::alignment<8>});
                     if constexpr (decltype(k)::value == 0) acc[r] = wv * xv;
@@ -507,7 +508,7 @@ struct F32Kernel {
                 });
             });
         });
-        es::block_store<float, R>(y + t * R, s, es::properties{es::alignment<4>});
+        es::block_store<float, R>(y + (size_t(tok) * threads + t) * R, s, es::properties{es::alignment<4>});
     }
 };
 
@@ -640,11 +641,15 @@ bool norm_chain(sycl::queue& q, const NormChain& c, int n) {
     return true;
 }
 
-bool gemv_f32_2560(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out) {
-    if (n_in != F32Kernel::N || n_out < 2 || n_out % F32Kernel::R || !card_ok(q)) return false;
+template <int N, int TH> void f32_launch(sycl::queue& q, const float* w, const float* x, float* y, int threads, int rows) {
+    q.parallel_for(sycl::nd_range<2>({size_t(rows), size_t(threads + WG - 1) / WG * WG}, {1, WG}),
+                   [k = F32Kernel<N, TH>{w, x, y, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+bool gemv_f32(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out, int rows) {
+    if ((n_in != 2560 && n_in != 2048) || n_out < 2 || n_out % 2 || rows < 1 || rows > 8 || !card_ok(q)) return false;
     if (!aligned(w, 8) || !aligned(x, 8) || !aligned(y, 4)) return false;
-    const int threads = n_out / F32Kernel::R;
-    q.parallel_for(sycl::nd_range<1>(size_t(threads + WG - 1) / WG * WG, WG), [k = F32Kernel{w, x, y, threads}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    if (n_in == 2560) f32_launch<2560, 1024>(q, w, x, y, n_out / 2, rows);
+    else f32_launch<2048, 512>(q, w, x, y, n_out / 2, rows);
     return true;
 }
 
