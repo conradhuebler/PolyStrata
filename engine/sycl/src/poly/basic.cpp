@@ -849,6 +849,7 @@ namespace {
 constexpr int GC = 64;              // tokens a chunk
 constexpr int GD = 128;             // a head's values
 constexpr int GJ = 32;              // value rows a scan work-group: two tiles of 16
+constexpr int GS = 8;               // sub-groups a scan work-group: with 4 a discrete card's threads were mostly idle
 // floats a chunk and head: U~ | W (GC x 2 GD), P (GC x GC), g (GC), Q (GC x GD, a partial chunk's only, padded with
 // nothing), Kd^T (GD x GC)
 constexpr size_t GS_P = size_t(GC) * 2 * GD, GS_G = GS_P + size_t(GC) * GC, GS_Q = GS_G + GC, GS_KT = GS_Q + size_t(GC) * GD;
@@ -994,15 +995,15 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
             for (int t = 0; t < GC; ++t) sc[size_t(t) * 2 * GD + col] = xs[t];
         });
     });
-    // phase B on the XMX engines (tf32 products, float sums): a work-group of 4 sub-groups a head and GJ value rows,
-    // the chunks in turn, M^T (key rows i, value columns j) in local memory.  Each sub-group takes 16 tokens of both
+    // phase B on the XMX engines (tf32 products, float sums): a work-group of GS sub-groups a head and GJ value rows,
+    // the chunks in turn, M^T (key rows i, value columns j) in local memory.  Each sub-group takes GC / GS tokens of both
     // column tiles, so a work-group reads a chunk's W, Q, P and Kd^T once for GJ values; U and the output come out of
     // the sums in registers (an accumulator's element r is row r, its lane the column).  A full chunk's Q is qkv's.
-    constexpr int NT = GJ / 16;
+    constexpr int NT = GJ / 16, TT = GC / 8 / GS;   // tiles of 8 tokens a sub-group
     const int slices = GD / GJ;
     qq.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> mt(sycl::range<1>(GD * GJ), h), us(sycl::range<1>(GC * GJ), h), gs(sycl::range<1>(GC), h);
-        h.parallel_for(sycl::nd_range<1>(size_t(n_head) * slices * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        h.parallel_for(sycl::nd_range<1>(size_t(n_head) * slices * 16 * GS, 16 * GS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             auto sg = it.get_sub_group();
             const int tid = int(it.get_local_id(0)), sgi = tid / 16, lane = tid % 16;
             const int hd = int(it.get_group(0)) / slices, j0 = (int(it.get_group(0)) % slices) * GJ, hk = hd % k_heads;
@@ -1012,7 +1013,7 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                 return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(const_cast<float*>(p));
             };
             auto rnd = [](float& x) { x = mx::round_to_tf32(x); };
-            for (int idx = tid; idx < GD * GJ; idx += 64) mt[idx] = mh[size_t(j0 + idx % GJ) * GD + idx / GJ];   // mt[i][j]
+            for (int idx = tid; idx < GD * GJ; idx += 16 * GS) mt[idx] = mh[size_t(j0 + idx % GJ) * GD + idx / GJ];   // mt[i][j]
             for (int c = 0; c < chunks; ++c) {
                 const int r0 = c * GC, nv = sycl::min(GC, rows - r0);
                 const float* sc = scr + (size_t(c) * n_head + hd) * GSCR;
@@ -1020,10 +1021,10 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                 const size_t qld = nv < GC ? size_t(GD) : rn;
                 if (tid < GC) gs[tid] = sc[GS_G + tid];
                 sycl::group_barrier(it.get_group());
-                // U = U~ - W M^T and Q M^T, tokens 16 sgi .. 16 sgi + 15
-                TC au[2][NT], aq[2][NT];
+                // U = U~ - W M^T and Q M^T, GC / GS tokens a sub-group
+                TC au[TT][NT], aq[TT][NT];
 #pragma unroll
-                for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < TT; ++m)
 #pragma unroll
                     for (int n = 0; n < NT; ++n) mx::joint_matrix_fill(sg, au[m][n], 0.0f), mx::joint_matrix_fill(sg, aq[m][n], 0.0f);
                 for (int k = 0; k < GD / 8; ++k) {
@@ -1034,8 +1035,8 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                         mx::joint_matrix_apply(sg, b[n], rnd);
                     }
 #pragma unroll
-                    for (int m = 0; m < 2; ++m) {
-                        const int t0 = 16 * sgi + 8 * m;
+                    for (int m = 0; m < TT; ++m) {
+                        const int t0 = 8 * (TT * sgi + m);
                         TA aw, aqq;
                         mx::joint_matrix_load(sg, aw, gp(sc + size_t(t0) * 2 * GD + GD + 8 * k), 2 * GD);
                         mx::joint_matrix_load(sg, aqq, gp(qsrc + size_t(t0) * qld + 8 * k), qld);
@@ -1049,10 +1050,10 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                     }
                 }
 #pragma unroll
-                for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < TT; ++m)
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        const int t0 = 16 * sgi + 8 * m;
+                        const int t0 = 8 * (TT * sgi + m);
                         const float* ut = sc + size_t(t0) * 2 * GD + j0 + 16 * n + lane;
                         int r = 0;
                         mx::joint_matrix_apply(sg, au[m][n], [&](float& x) { x = ut[size_t(r++) * 2 * GD] - x; });
@@ -1061,8 +1062,8 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                 sycl::group_barrier(it.get_group());
                 // o_t = e^(g_t) (Q M^T)_t + (P U)_t
 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
-                    const int mt8 = 2 * sgi + m;   // the token tile
+                for (int m = 0; m < TT; ++m) {
+                    const int mt8 = TT * sgi + m;   // the token tile
                     TC ap[NT];
 #pragma unroll
                     for (int n = 0; n < NT; ++n) mx::joint_matrix_fill(sg, ap[n], 0.0f);
@@ -1089,12 +1090,12 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                         });
                     }
                 }
-                // M^T = e^(g_63) M^T + Kd^T U, key rows 32 sgi .. 32 sgi + 31
+                // M^T = e^(g_63) M^T + Kd^T U, key rows GD / GS a sub-group
                 {
                     const float eg = sycl::exp(gs[GC - 1]);
 #pragma unroll
-                    for (int ti = 0; ti < 4; ++ti) {
-                        const int i0 = 32 * sgi + 8 * ti;
+                    for (int ti = 0; ti < GD / 8 / GS; ++ti) {
+                        const int i0 = GD / GS * sgi + 8 * ti;
                         TC am[NT];
 #pragma unroll
                         for (int n = 0; n < NT; ++n) {
@@ -1120,7 +1121,7 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
                 }
                 sycl::group_barrier(it.get_group());
             }
-            for (int idx = tid; idx < GD * GJ; idx += 64) mh[size_t(j0 + idx % GJ) * GD + idx / GJ] = mt[idx];
+            for (int idx = tid; idx < GD * GJ; idx += 16 * GS) mh[size_t(j0 + idx % GJ) * GD + idx / GJ] = mt[idx];
         });
     });
 }
