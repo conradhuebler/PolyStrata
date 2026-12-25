@@ -473,4 +473,170 @@ bool window_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uin
     return true;
 }
 
+// ---- a prompt batch's attention over NemoChonk's selected keys (nemochonk_kernels.cpp's attend()), on the XMX engines
+//
+// All 16 heads of a token read the same keys (one KV head of 256 values).  A work-group of four threads takes a token,
+// a thread 64 of the 256 values: it forms its part of the scores of NK keys for the 16 heads, the parts are summed
+// through local memory, and each thread adds the weighted values of its 64.  So a key's row is read once, not once a
+// head.  Queries and weights as two halves each, as in BatchKernel.
+namespace {
+template <int NK> struct SelKernel {   // NK keys between two barriers
+    const float* q;
+    const half *kc, *vc;
+    const int32_t* sel;
+    float* out;
+    int sel_stride, top_k, dense_rows, pos;
+    float scale;
+    static constexpr int H = 16, D = 256, WG = 4, W = D / WG, NB = NK / 16;
+    static constexpr int PART = NK * H * 4, SLM = 2 * WG * PART;   // two buffers in turn: a thread may be a step ahead
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        namespace xm = es::xmx;
+        es::slm_init<SLM>();
+        const int t = int(it.get_group(0)), u = int(it.get_local_id(0)), at = pos + t;
+        const bool dense = t < dense_rows;
+        const int all = dense ? at + 1 : top_k;
+        const int32_t* sl = sel + size_t(t) * sel_stride;
+        // the queries, a head a lane: pairs of values by 16 lanes
+        simd<int, 16 * W / 2> qb, qlo;
+        const size_t row = size_t(t) * H * D + size_t(u) * W;
+        unroll<H>([&](auto h) XE_AI {
+            const simd<float, W> qf = es::block_load<float, W>(q + row + h * D, es::properties{es::alignment<8>});
+            simd<half, W> qh = qf;
+            qb.template select<W / 2, 16>(h) = qh.template bit_cast_view<int>();
+            qh = simd<float, W>(qf - simd<float, W>(qh));
+            qlo.template select<W / 2, 16>(h) = qh.template bit_cast_view<int>();
+        });
+        constexpr float ninf = -std::numeric_limits<float>::infinity();
+        simd<float, 16> m = ninf, l = 0.0f;
+        simd<float, 16 * W> o = 0.0f;   // for each 16 of the values: the 16 heads' rows of 16
+        const simd<int, 16> iota(0, 1);
+        const half *kb = kc + size_t(u) * W, *vb = vc + size_t(u) * W;
+        auto rows16 = [&](const half* p, simd<int, 16> key) XE_AI {
+            simd<half, 16 * W> r;
+            unroll<16>([&](auto k) XE_AI {
+                r.template select<W, 1>(W * k) = es::block_load<half, W>(p + size_t(unsigned(int(key[k]))) * D, es::properties{es::alignment<8>});
+            });
+            return r;
+        };
+        uint32_t buf = 0;
+        for (int a0 = 0; a0 < all; a0 += NK, buf ^= 1) {
+            simd<int, NK> keys;   // -1: none
+            unroll<NB>([&](auto b) XE_AI {
+                const simd<int, 16> a = iota + (a0 + 16 * b);
+                simd<int, 16> key = a;
+                es::simd_mask<16> none = a >= all;
+                if (!dense) {
+                    if (a0 + 16 * b + 16 <= all) {
+                        key = es::block_load<int, 16>(sl + a0 + 16 * b, es::properties{es::alignment<4>});
+                    } else {
+                        simd<int, 16> i = a;
+                        i.merge(simd<int, 16>(0), none);
+                        key = es::gather<int, 16>(sl, simd<uint32_t, 16>(i * 4));
+                    }
+                    none = none | (key < 0) | (key > at);
+                }
+                key.merge(simd<int, 16>(-1), none);
+                keys.template select<16, 1>(16 * b) = key;
+                const simd<int, 16> k0 = es::max<int>(key, simd<int, 16>(0));
+                unroll<16>([&](auto k) XE_AI { fetch<W / 2>(vb + size_t(unsigned(int(k0[k]))) * D); });
+                const simd<half, 16 * W> r = rows16(kb, k0);
+                simd<float, 256> s = 0.0f;   // a key's 16 heads
+                unroll<W / 16>([&](auto d) XE_AI {
+                    const simd<half, 256> qh = qb.template bit_cast_view<half>().template select<256, 1>(256 * d);
+                    const simd<half, 256> ql = qlo.template bit_cast_view<half>().template select<256, 1>(256 * d);
+                    unroll<2>([&](auto v) XE_AI {
+                        const simd<half, 128> ka = r.template replicate_vs_w_hs<8, W, 16, 1>(8 * W * v + 16 * d);
+                        s.template select<128, 1>(128 * v) = xm::dpas<8, 8, float>(simd<float, 128>(s.template select<128, 1>(128 * v)), qh, ka);
+                        s.template select<128, 1>(128 * v) = xm::dpas<8, 8, float>(simd<float, 128>(s.template select<128, 1>(128 * v)), ql, ka);
+                    });
+                });
+                const uint32_t to = (buf * WG + u) * PART + 1024 * b;
+                unroll<2>([&](auto v) XE_AI {
+                    es::slm_block_store<float, 128>(to + 512 * v, simd<float, 128>(s.template select<128, 1>(128 * v)), es::properties{es::alignment<16>});
+                });
+            });
+            es::barrier();
+            simd<float, 16 * NK> s;
+            simd<float, 16> mn = m;
+            unroll<NB>([&](auto b) XE_AI {
+                unroll<2>([&](auto v) XE_AI {
+                    const uint32_t from = buf * WG * PART + 1024 * b + 512 * v;
+                    simd<float, 128> x = es::slm_block_load<float, 128>(from, es::properties{es::alignment<16>});
+                    unroll<WG - 1>([&](auto w) XE_AI { x += es::slm_block_load<float, 128>(from + (w + 1) * PART, es::properties{es::alignment<16>}); });
+                    x *= scale;
+                    unroll<8>([&](auto k) XE_AI {
+                        const int kk = 16 * b + 8 * v + k;
+                        x.template select<16, 1>(16 * k).merge(simd<float, 16>(ninf), es::simd_mask<16>(int(keys[kk]) < 0));
+                        mn = es::max<float>(mn, simd<float, 16>(x.template select<16, 1>(16 * k)));
+                    });
+                    s.template select<128, 1>(256 * b + 128 * v) = x;
+                });
+            });
+            const es::simd_mask<16> up = mn > m;
+            if (up.any()) {
+                simd<float, 16> keep = 1.0f;
+                keep.merge(es::exp(simd<float, 16>(m - mn)), up);
+                l *= keep;
+                unroll<16>([&](auto h) XE_AI {
+                    const float f = keep[h];
+                    unroll<W / 16>([&](auto d) XE_AI { o.template select<16, 1>(256 * d + 16 * h) *= f; });
+                });
+                m = mn;
+            }
+            const simd<float, 16> top = es::max<float>(m, simd<float, 16>(std::numeric_limits<float>::lowest()));   // no key so far: weights 0
+            unroll<NB>([&](auto b) XE_AI {
+                simd<half, 256> w, wl;   // a head's 16 weights, and their rests
+                unroll<16>([&](auto k) XE_AI {
+                    const simd<float, 16> e = es::exp(simd<float, 16>(s.template select<16, 1>(256 * b + 16 * k) - top));
+                    l += e;
+                    simd<half, 16> eh = e;
+                    w.template select<16, 16>(k) = eh;
+                    eh = simd<float, 16>(e - simd<float, 16>(eh));
+                    wl.template select<16, 16>(k) = eh;
+                });
+                simd<half, 16 * W> r = rows16(vb, es::max<int>(simd<int, 16>(keys.template select<16, 1>(16 * b)), simd<int, 16>(0)));
+                unroll<W / 16>([&](auto d) XE_AI {
+                    simd<half, 256> v2;   // two keys' values side by side
+                    unroll<8>([&](auto y) XE_AI {
+                        v2.template select<16, 2>(32 * y) = r.template select<16, 1>(2 * y * W + 16 * d);
+                        v2.template select<16, 2>(32 * y + 1) = r.template select<16, 1>((2 * y + 1) * W + 16 * d);
+                    });
+                    unroll<2>([&](auto g) XE_AI {
+                        simd<float, 128> x = o.template select<128, 1>(256 * d + 128 * g);
+                        x = xm::dpas<8, 8, float>(x, v2, simd<half, 128>(w.template select<128, 1>(128 * g)));
+                        o.template select<128, 1>(256 * d + 128 * g) = xm::dpas<8, 8, float>(x, v2, simd<half, 128>(wl.template select<128, 1>(128 * g)));
+                    });
+                });
+            });
+        }
+        simd<float, 16> inv = 0.0f;
+        inv.merge(1.0f / l, l > 0.0f);
+        unroll<H>([&](auto h) XE_AI {
+            simd<float, W> v;
+            unroll<W / 16>([&](auto d) XE_AI { v.template select<16, 1>(16 * d) = o.template select<16, 1>(256 * d + 16 * h); });
+            v *= float(inv[h]);
+            es::block_store<float, W>(out + row + h * D, v, es::properties{es::alignment<8>});
+        });
+    }
+};
+}  // namespace
+
+bool sel_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, int top_k,
+               int dense_rows, long long pos, int rows, int n_head, int dim, float scale, float* out) {
+    static const bool on = [] {   // STRATA_SYCL_SEL_XMX=0: a batch's attention over selected keys a head at a time
+        const char* v = std::getenv("STRATA_SYCL_SEL_XMX");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || dim != 256 || n_head != 16 || rows < 1 || pos < 0 || pos + rows > (1ll << 30) || (dense_rows < rows && (!sel || top_k < 1)) ||
+        !aligned(qv, 8) || !aligned(kc, 8) || !aligned(vc, 8) || !aligned(sel, 4) || !aligned(out, 8) ||
+        poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    using K = SelKernel<32>;
+    const K k{qv, reinterpret_cast<const half*>(kc), reinterpret_cast<const half*>(vc), sel, out, sel_stride, top_k, dense_rows, int(pos), scale};
+    q.parallel_for(sycl::nd_range<1>(size_t(rows) * K::WG, K::WG),
+                   sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                   [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
 }  // namespace strata::poly::xe2

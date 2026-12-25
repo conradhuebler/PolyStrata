@@ -65684,7 +65684,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1679,
+     "line": 1716,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65921,6 +65921,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_CONV_BLOCKS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 774,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: conv4_silu() with one work-item a channel for any batch, as before (the same bits; 12,000-token prompts on B70: NemoChonk 3,313 -> 3,490, Ornith 4,205 -> 4,390 tok/s with it on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_DENSE_DPAS",
    "backends": [
     "sycl"
@@ -65928,7 +65961,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2781,
+     "line": 2837,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65947,8 +65980,8 @@
    "first_commit": "a1d82b8eb5",
    "first_date": "2026-12-07",
    "since": null,
-   "last_commit": "bcc0d57348",
-   "last_date": "2026-12-23",
+   "last_commit": "cac920e1b8",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL: =0 takes oneMKL for all of a prompt's dense products",
@@ -66406,7 +66439,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1095,
+     "line": 1132,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67192,7 +67225,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2761,
+     "line": 2817,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67227,7 +67260,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2765,
+     "line": 2821,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67262,7 +67295,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2594,
+     "line": 2650,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67297,19 +67330,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2611,
+     "line": 2667,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2627,
+     "line": 2683,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2638,
+     "line": 2694,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67344,7 +67377,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2819,
+     "line": 2875,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67379,7 +67412,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2661,
+     "line": 2717,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67414,7 +67447,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2586,
+     "line": 2642,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67484,7 +67517,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2859,
+     "line": 2915,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68325,6 +68358,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Path of a routing audit file; read only in builds with STRATA_SYCL_WORKLOAD_TRACE and needs device planning (sycl/src/core/verify.cpp:908). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_SEL_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 627,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: a prompt batch's attention over NemoChonk's selected keys a head at a time, as before (12,000-token prompt on two B70: 3,500 -> 4,270 tok/s with it on).",
    "retire_after": "",
    "retired_in": ""
   },

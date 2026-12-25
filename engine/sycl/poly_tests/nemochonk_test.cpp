@@ -319,11 +319,13 @@ void decode_moe() {
 }
 
 void attention() {
-    const int H = 16, D = 256, top = 64;
-    for (const auto& [pos, rows] : std::vector<std::pair<int, int>>{{0, 1}, {40, 1}, {500, 1}, {40, 40}, {300, 9}}) {
+    const int H = 16, D = 256;
+    struct Case { int pos, rows, top; float peak; };   // peak: the queries' size, a few keys with all the weight at 16
+    for (const auto& [pos, rows, top, peak] : std::vector<Case>{{0, 1, 64, 2}, {40, 1, 64, 2}, {500, 1, 64, 2}, {40, 40, 64, 2}, {300, 9, 64, 2},
+             {0, 70, 64, 2}, {40, 100, 64, 2}, {500, 64, 64, 2}, {500, 64, 75, 16}, {0, 64, 64, 16}, {3000, 40, 2048, 2}, {3000, 40, 2048, 8}, {2030, 40, 2048, 16}}) {
         const int n = pos + rows;
         const auto K = halves(rnd(size_t(n) * D)), V = halves(rnd(size_t(n) * D)), IK = halves(rnd(size_t(n) * 128));
-        const auto qv = rnd(size_t(rows) * H * D, 2.0f), iq = rnd(size_t(rows) * 4 * 128), iw = rnd(size_t(rows) * 4);
+        const auto qv = rnd(size_t(rows) * H * D, peak), iq = rnd(size_t(rows) * 4 * 128), iw = rnd(size_t(rows) * 4);
         Dv<uint16_t> dk(K), dv(V), dik(IK);
         Dv<float> dq(qv), diq(iq), diw(iw), sc(size_t(rows) * n), sc2(size_t(rows) * n), o(size_t(rows) * H * D);
         Dv<int32_t> sel(size_t(rows) * top);
