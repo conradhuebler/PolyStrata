@@ -67014,6 +67014,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_IDX_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 1069,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: NemoChonk's scores of the keys its attention may choose, for a prompt batch, a key a lane as before (128 tokens over 120,000 keys on one B70: 4,680 -> 473 us with it on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_IQ4_LOOKUP",
    "backends": [
     "sycl"
@@ -68449,11 +68482,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4cc1b47010",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4cc1b47010",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "=0: a few tokens' attention over all keys without the XMX engines, a key read once for every two or three heads, as before (120,000 keys, one token and four: 1,284 and 6,898 us -> 477 and 591 with it on, Kolibri's heads on one B70).",
@@ -68523,6 +68556,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default, and compiled only in builds that define the macro of the same name: the TLA attention kernel for batch 32 with a 2,051 cap (sycl/src/prefill/prefill.cpp:3638). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_TOPK_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 1190,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: NemoChonk's choice of keys a score a lane as before (over 120,000 keys on one B70, one token and 128: 245 and 861 us -> 96 and 385 with it on).",
    "retire_after": "",
    "retired_in": ""
   },

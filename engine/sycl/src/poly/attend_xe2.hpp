@@ -31,4 +31,12 @@ bool sel_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16
 bool all_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, long long pos, int rows, int n_head, int kv_heads,
                int dim, float scale, float* out);
 
+// NemoChonk's idx_score4() on the XMX engines: every key's score for each token, four heads of 128 values; false if the
+// caller must do it.
+bool idx_score(sycl::queue& q, const float* qx, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
+               long long pos, float wscale);
+
+// NemoChonk's idx_topk() in ESIMD, the same keys; false if the caller must do it.
+bool idx_topk(sycl::queue& q, const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, long long pos, int rows);
+
 }  // namespace strata::poly::xe2
