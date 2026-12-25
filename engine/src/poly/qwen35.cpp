@@ -1758,9 +1758,18 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     {
         SameX same(*this);
         const bool projected = attn_project(B, n);
-        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-        attn_store(B, pos, n, projected);
+#if defined(STRATA_GPU_SYCL)
+        if (fused_ && at && !axes && B.keys && !codes_read() && opt_.kv_format == KvFmt::kFp16 && n < kStageRows) {
+            if (!projected) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+            attn_norm_store(qg_, fp(B.q_norm), q_, kraw_, fp(B.k_norm), B.keys, v_, B.vals, head_dim_, n_head_, n_kv_, n_rot_,
+                            theta_scale_, n, rms_eps_, at, 0, st_, 2 * head_dim_);
+        } else
+#endif
+        {
+            head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                           rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+            attn_store(B, pos, n, projected);
+        }
     }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
@@ -1790,6 +1799,14 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
                n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
                q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, nullptr,
                (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/);
+#if defined(STRATA_GPU_SYCL)
+    if (fused_ && n < kStageRows && head_dim_ % 32 == 0 && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+        kernels::native_mmvq_supported((int) B.wo.type)) {
+        mul_sigmoid_q8(att_, qg_ + head_dim_, q8_, head_dim_, n * n_head_, 2 * head_dim_, st_);
+        lin(B.wo, att_, ao_, n, q8_);
+        return;
+    }
+#endif
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -2307,6 +2324,12 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
 #if defined(STRATA_GPU_SYCL)
     if (fused_ && n < kStageRows && n_ff_shexp_ % 32 == 0 && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
         kernels::native_mmvq_supported((int) L.sh_down.type)) {
+        if (moe_sum_later(n)) {   // layer_tail()'s sum takes the gate
+            swiglu_gate_q8(g_, u_, q8_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], fp(blocks_[(size_t) il].sh_gate_inp), xn_,
+                           sg_, n_embd_, n, st_);
+            lin(L.sh_down, h_, fo_, n, q8_);
+            return;
+        }
         swiglu_clamp_q8(g_, u_, q8_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n, q8_);
     } else

@@ -459,32 +459,49 @@ void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float
     });
 }
 
+// A work-item's value h of the 32 its sub-group quantizes to block i / 32 of y, the bytes of native_quantize_q8_1()
+struct Q8Block {
+    sycl::half2 ds;
+    int8_t qs[32];
+};
+static inline void put_q8(Q8Block* y, size_t i, float h) {
+    const float amax = warp_max(sycl::fabs(h));
+    const float sum = warp_sum(h);
+    constexpr float kHalfMax = 65504.0f;
+    const auto finite = [](float v) { return sycl::fabs(v) > kHalfMax ? sycl::copysign(kHalfMax, v) : v; };
+    const float d = finite(amax / 127.0f);
+    int8_t qv = 0;
+    if (amax != 0.0f) {
+        const float rr = sycl::round(h / d);
+        qv = (int8_t) (rr > 127.0f ? 127.0f : rr < -127.0f ? -127.0f : rr);
+    }
+    y[i >> 5].qs[i & 31] = qv;
+    if ((i & 31) == 0) y[i >> 5].ds = sycl::half2(sycl::half(finite(d)), sycl::half(finite(sum)));
+}
+static inline float swiglu_value(float gate, float up, float limit) {
+    const float g = sycl::fmin(gate, limit);
+    const float u = sycl::fmin(sycl::fmax(up, -limit), limit);
+    return g / (1.0f + sycl::exp(-g)) * u;
+}
+
 // swiglu_clamp() and its values' quantization in one launch, the bytes of the two
 void swiglu_clamp_q8(const float* gate, const float* up, void* q8, int n, float limit, void* stream) {
     if (n <= 0 || n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8: requires n % 32 == 0");
-    struct QB {
-        sycl::half2 ds;
-        int8_t qs[32];
-    };
-    QB* y = (QB*) q8;
+    Q8Block* y = (Q8Block*) q8;
     q(stream).parallel_for(grid(groups(size_t(n), 128), 1, 1, 128), [=](sycl::nd_item<3> it) STRATA_SG32 {
         const int i = int(it.get_global_id(2));
-        if (i >= n) return;   // whole sub-groups
-        const float g = sycl::fmin(gate[i], limit);
-        const float u = sycl::fmin(sycl::fmax(up[i], -limit), limit);
-        const float h = g / (1.0f + sycl::exp(-g)) * u;
-        const float amax = warp_max(sycl::fabs(h));
-        const float sum = warp_sum(h);
-        constexpr float kHalfMax = 65504.0f;
-        const auto finite = [](float v) { return sycl::fabs(v) > kHalfMax ? sycl::copysign(kHalfMax, v) : v; };
-        const float d = finite(amax / 127.0f);
-        int8_t qv = 0;
-        if (amax != 0.0f) {
-            const float rr = sycl::round(h / d);
-            qv = (int8_t) (rr > 127.0f ? 127.0f : rr < -127.0f ? -127.0f : rr);
-        }
-        y[i >> 5].qs[i & 31] = qv;
-        if ((i & 31) == 0) y[i >> 5].ds = sycl::half2(sycl::half(finite(d)), sycl::half(finite(sum)));
+        if (i < n) put_q8(y, size_t(i), swiglu_value(gate[i], up[i], limit));   // whole sub-groups
+    });
+}
+
+// mul_sigmoid() with a gate a value, and the products' quantization
+void mul_sigmoid_q8(const float* x, const float* g, void* q8, int n, int rows, int g_stride, void* stream) {
+    if (n <= 0 || n % 32 != 0) throw std::invalid_argument("mul_sigmoid_q8: requires n % 32 == 0");
+    Q8Block* y = (Q8Block*) q8;
+    const size_t all = size_t(n) * rows;
+    q(stream).parallel_for(grid(groups(all, 128), 1, 1, 128), [=](sycl::nd_item<3> it) STRATA_SG32 {
+        const size_t i = it.get_global_id(2);
+        if (i < all) put_q8(y, i, x[i] * sigmoid(g[i / n * g_stride + i % n]));
     });
 }
 
@@ -581,7 +598,8 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
 // puts them, and store_f16_at() of the values: their bits.  at[0] is the first token's row, at[1] its turn.
 void attn_norm_store(const float* qx, const float* wq, float* qy, const float* kx, const float* wk, uint16_t* kc,
                      const float* vx, uint16_t* vc, int dim, int n_head, int n_kv, int n_rot, float theta_scale, int rows,
-                     float eps, const long long* at, int ring, void* stream) {
+                     float eps, const long long* at, int ring, void* stream, int q_stride) {
+    const int step = q_stride ? q_stride : dim;
     const int threads = dim >= 256 ? 256 : 128, width = n_kv * dim, heads = rows * (n_head + n_kv);
     const auto place = [=](int tok) {
         const long long row = at[0] + tok;
@@ -596,7 +614,7 @@ void attn_norm_store(const float* qx, const float* wq, float* qy, const float* k
         }
         const bool key = c.bx() >= rows * n_head;
         const int hd = key ? c.bx() - rows * n_head : c.bx(), tok = hd / (key ? n_kv : n_head);
-        const float* xr = (key ? kx : qx) + size_t(hd) * dim;
+        const float* xr = key ? kx + size_t(hd) * dim : qx + size_t(hd) * step;
         const float* w = key ? wk : wq;
         float ss = 0.0f;
         for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
@@ -649,6 +667,30 @@ void gate_sigmoid(const float* w, const float* x, float* g, int n, int rows, voi
         for (int i = c.tx(); i < n; i += c.dx()) acc += w[i] * xr[i];
         acc = block_sum(acc, part, it, c.dx());
         if (c.tx() == 0) g[c.by()] = sigmoid(acc);
+    });
+}
+// swiglu_clamp_q8() of n values and gate_sigmoid() of nx inputs a row: the first groups the one, the last the other
+void swiglu_gate_q8(const float* gate, const float* up, void* q8, int n, float limit, const float* w, const float* x, float* g,
+                    int nx, int rows, void* stream) {
+    if (n <= 0 || n % 32 != 0) throw std::invalid_argument("swiglu_gate_q8: requires n % 32 == 0");
+    Q8Block* y = (Q8Block*) q8;
+    const int threads = nx >= 128 ? sum_threads(nx) : 32, first = int(groups(size_t(n), threads));
+    q(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> parts(sycl::range<1>(32), h);
+        h.parallel_for(grid(first + rows, 1, 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu c{it};
+            if (c.bx() < first) {
+                const int i = c.bx() * c.dx() + c.tx();
+                if (i < n) put_q8(y, size_t(i), swiglu_value(gate[i], up[i], limit));   // whole sub-groups
+                return;
+            }
+            const int r = c.bx() - first;
+            const float* xr = x + size_t(r) * nx;
+            float acc = 0.0f;
+            for (int i = c.tx(); i < nx; i += c.dx()) acc += w[i] * xr[i];
+            acc = block_sum(acc, parts.get_multi_ptr<sycl::access::decorated::no>().get(), it, c.dx());
+            if (c.tx() == 0) g[r] = sigmoid(acc);
+        });
     });
 }
 void moe_sum_gate_add_norm_q8(const float* x, const float* wts, float* acc, const float* gate, float* r, const float* w,
