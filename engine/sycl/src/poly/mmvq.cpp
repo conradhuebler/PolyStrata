@@ -2069,7 +2069,63 @@ template <> struct Part<11> {
         return r;
     }
 };
-template <int TYPE> constexpr bool kKParts = TYPE == 11 || TYPE == 12 || TYPE == 13 || TYPE == 14;
+// Q2_K (84-byte blocks, 4-byte aligned): the scales, d and dmin once; a part four steps, their 32 code bytes
+template <> struct Part<10> {
+    static constexpr int STEPS = 4;
+    uint32_t s[4], q[8];
+    float d, m;
+    void head(const uint8_t* bp) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(bp);
+        *reinterpret_cast<xe::u4a*>(s) = *reinterpret_cast<const xe::u4a*>(p);
+        const uint32_t dm = p[20];
+        d = half_lo(dm), m = half_hi(dm);
+    }
+    void part(const uint8_t* bp, int hf) { ld4n<2>(reinterpret_cast<const uint32_t*>(bp) + 4 + 8 * hf, q); }
+    Raw<10> raw(int sp) const {
+        const int j = sp / 2, hl = sp % 2, sc = wb(s, 8 * (j / 4) + 2 * (j % 4) + hl);
+        Raw<10> r;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) r.q[w] = q[4 * hl + w];
+        r.ds = d * float(sc & 0xF);
+        r.dm = m * float(sc >> 4);
+        r.sh = 2 * (j % 4);
+        return r;
+    }
+};
+// IQ2_XS (74-byte blocks, 2-byte aligned): d and the 8 scale bytes once; a part four steps, their 16 grid indices.
+// No byte read past the block's own.
+template <> struct Part<17> {
+    static constexpr int STEPS = 4;
+    float d;
+    uint32_t s[2], q[8];
+    void head(const uint8_t* bp) {   // d at 0, the scales at 66 .. 73
+        d = float(*reinterpret_cast<const sycl::half*>(bp));
+        if (reinterpret_cast<uintptr_t>(bp) & 2) {   // bp + 66 is 4-byte aligned
+            *reinterpret_cast<xe::u2a*>(s) = *reinterpret_cast<const xe::u2a*>(bp + 66);
+        } else {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(bp + 64);
+            const uint32_t a = p[0], b = p[1], c = uint32_t(*reinterpret_cast<const uint16_t*>(bp + 72));
+            s[0] = (a >> 16) | (b << 16), s[1] = (b >> 16) | (c << 16);
+        }
+    }
+    void part(const uint8_t* bp, int hf) {   // bytes 2 + 32 hf .. 33 + 32 hf
+        if (reinterpret_cast<uintptr_t>(bp) & 2) {
+            ld4n<2>(reinterpret_cast<const uint32_t*>(bp + 2) + 8 * hf, q);
+        } else {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(bp) + 8 * hf;
+            uint32_t u[9];
+            ld4n<2>(p, u);
+            u[8] = p[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q[i] = (u[i] >> 16) | (u[i + 1] << 16);
+        }
+    }
+    Raw<17> raw(int sp) const {
+        const int j = sp / 2, hl = sp % 2;
+        return {q[2 * (j % 4) + hl], d * (0.5f + float((wb(s, j) >> (4 * hl)) & 0xF)) * 0.25f};
+    }
+};
+template <int TYPE> constexpr bool kKParts = TYPE == 10 || TYPE == 11 || TYPE == 12 || TYPE == 13 || TYPE == 14 || TYPE == 17;
 #else
 template <int TYPE> constexpr bool kKParts = TYPE == 14;
 #endif
