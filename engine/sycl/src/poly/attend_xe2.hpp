@@ -21,4 +21,8 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
 bool bie_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, float* out,
                float scale, int dim, int n_head, int kv_heads, int sink, int recent, long long pos, int rows);
 
+/// The same kernel for a prompt batch's rows that each attend the last `window` keys, in a ring of `ring` rows (0: none).
+bool window_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, float* out, float scale, int dim, int n_head,
+                  int kv_heads, int window, int ring, long long pos, int rows);
+
 }  // namespace strata::poly::xe2

@@ -308,7 +308,7 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
     return true;
 }
 
-// ---- a prompt batch's attention over selected keys (bienenelfe.cpp's bie_attend()), on the XMX engines
+// ---- a prompt batch's attention over selected keys (bienenelfe.cpp's bie_attend()) or a sliding window, on the XMX engines
 //
 // A thread takes a token and a KV head: 16 keys at a time it loads their rows once for the 12 heads that read them,
 // forms the scores as K (16 keys x 128 halves) times the queries and adds W^T (the weights) times V to float sums.  Queries
@@ -316,12 +316,12 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
 // 5e-4, with both by 3e-6 as bie_attend()'s.  A running maximum a head as there.
 namespace {
 constexpr int BH = 12, BK = 16, BD = 128, BWG = 4;   // heads a KV head, keys at a time, values a head, threads a group
-struct BieBatch {
+template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a ring of `ring` rows (0: none), sel unused
     const float* q;
     const half *kc, *vc;
     const int32_t* sel;
     float* out;
-    int sel_stride, n_head, kv_heads, sink, recent, pos, units;
+    int sel_stride, n_head, kv_heads, sink, recent, pos, units, window, ring;
     float scale;
     static constexpr int LO = 16 * BD * 2;   // bytes of a thread's queries' rests, in local memory
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
@@ -331,10 +331,17 @@ struct BieBatch {
         const int id = int(it.get_global_id(0));
         if (id >= units) return;
         const int t = id / kv_heads, g = id % kv_heads, p = pos + t, width = kv_heads * BD;
-        const int32_t* sl = sel + size_t(t) * sel_stride;
-        const int cnt = int(simd<int, 1>(es::block_load<int, 1>(sl))[0]);
+        const int32_t* sl = nullptr;
         // the keys in their order: the first ns, the cnt selected ones, the nr from r0
-        const int ns = sink < p + 1 ? sink : p + 1, r0 = sink > p - recent + 1 ? sink : p - recent + 1, nr = p - r0 + 1 > 0 ? p - r0 + 1 : 0;
+        int cnt = 0, ns = 0, r0 = 0, nr = 0;
+        if constexpr (WIN) {
+            r0 = p >= window ? p - window + 1 : 0, nr = p - r0 + 1;
+            if (ring > 0) r0 %= ring;
+        } else {
+            sl = sel + size_t(t) * sel_stride;
+            cnt = int(simd<int, 1>(es::block_load<int, 1>(sl))[0]);
+            ns = sink < p + 1 ? sink : p + 1, r0 = sink > p - recent + 1 ? sink : p - recent + 1, nr = p - r0 + 1 > 0 ? p - r0 + 1 : 0;
+        }
         const int all = ns + cnt + nr;
         // the queries, a head a lane: 8 pairs of values by 16 lanes for each 16 values
         simd<int, 16 * BD / 2> qb = 0, qlo = 0;
@@ -360,12 +367,17 @@ struct BieBatch {
             const es::simd_mask<BK> none = a >= all;
             a.merge(simd<int, BK>(all - 1), none);
             simd<int, BK> key = a;
-            const es::simd_mask<BK> late = a >= ns + cnt, chosen = (a >= ns) & (a < ns + cnt);
-            key.merge(a - (ns + cnt) + r0, late);
-            if (chosen.any()) {
-                simd<int, BK> at = a - ns;
-                at.merge(simd<int, BK>(0), !chosen);
-                key.merge(es::gather<int, BK>(sl + 1, simd<uint32_t, BK>(at * 4)), chosen);
+            if constexpr (WIN) {
+                key += r0;
+                if (ring > 0) key.merge(key - ring, key >= ring);   // a window is no longer than the ring
+            } else {
+                const es::simd_mask<BK> late = a >= ns + cnt, chosen = (a >= ns) & (a < ns + cnt);
+                key.merge(a - (ns + cnt) + r0, late);
+                if (chosen.any()) {
+                    simd<int, BK> at = a - ns;
+                    at.merge(simd<int, BK>(0), !chosen);
+                    key.merge(es::gather<int, BK>(sl + 1, simd<uint32_t, BK>(at * 4)), chosen);
+                }
             }
             simd<half, BK * BD> r;
             // the values are asked for with the keys, and used after them
@@ -436,20 +448,40 @@ struct BieBatch {
 };
 }  // namespace
 
+namespace {
+bool batch_fits(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const float* out, int dim, int n_head, int kv_heads,
+                long long pos, int rows) {
+    return dim == BD && kv_heads >= 1 && n_head == BH * kv_heads && rows >= 1 && pos >= 0 && pos + rows <= (1ll << 30) && aligned(qv, 8) &&
+           aligned(kc, 8) && aligned(vc, 8) && aligned(out, 8) && poly::xe::detect_intel_gen(q.get_device()) == poly::xe_caps::IntelGpuGen::Battlemage;
+}
+template <bool WIN> void batch_launch(sycl::queue& q, const BatchKernel<WIN>& k) {
+    q.parallel_for(sycl::nd_range<1>(size_t(k.units + BWG - 1) / BWG * BWG, BWG),
+                   sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                   [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+}  // namespace
+
 bool bie_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, float* out,
                float scale, int dim, int n_head, int kv_heads, int sink, int recent, long long pos, int rows) {
     static const bool on = [] {   // STRATA_SYCL_BIE_XMX=0: a batch's attention over selected keys as a few tokens' is
         const char* v = std::getenv("STRATA_SYCL_BIE_XMX");
         return !(v && v[0] == '0');
     }();
-    const auto al = [](const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; };
-    if (!on || dim != BD || kv_heads < 1 || n_head != BH * kv_heads || rows < 1 || pos + rows > (1ll << 30) || !al(qv, 8) || !al(kc, 8) || !al(vc, 8) ||
-        !al(out, 8) || !al(sel, 4) || poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
-        return false;
-    const int units = rows * kv_heads;
-    const BieBatch k{qv, reinterpret_cast<const half*>(kc), reinterpret_cast<const half*>(vc), sel, out, sel_stride, n_head, kv_heads, sink, recent, int(pos), units, scale};
-    q.parallel_for(sycl::nd_range<1>(size_t(units + BWG - 1) / BWG * BWG, BWG), sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
-                   [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    if (!on || !aligned(sel, 4) || !batch_fits(q, qv, kc, vc, out, dim, n_head, kv_heads, pos, rows)) return false;
+    batch_launch(q, BatchKernel<false>{qv, reinterpret_cast<const half*>(kc), reinterpret_cast<const half*>(vc), sel, out, sel_stride, n_head,
+                                       kv_heads, sink, recent, int(pos), rows * kv_heads, 0, 0, scale});
+    return true;
+}
+
+bool window_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, float* out, float scale, int dim, int n_head,
+                  int kv_heads, int window, int ring, long long pos, int rows) {
+    static const bool on = [] {   // STRATA_SYCL_WINDOW_XMX=0: a batch's attention in a sliding window as a few tokens' is
+        const char* v = std::getenv("STRATA_SYCL_WINDOW_XMX");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || window < 1 || (ring > 0 && ring < window) || !batch_fits(q, qv, kc, vc, out, dim, n_head, kv_heads, pos, rows)) return false;
+    batch_launch(q, BatchKernel<true>{qv, reinterpret_cast<const half*>(kc), reinterpret_cast<const half*>(vc), nullptr, out, 0, n_head,
+                                      kv_heads, 0, 0, int(pos), rows * kv_heads, window, ring, scale});
     return true;
 }
 
