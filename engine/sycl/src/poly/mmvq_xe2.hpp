@@ -16,7 +16,7 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
 
-/// y = W x for Q2_K, Q3_K and Q6_K matrices (ggml types 10, 11, 14): one at w, or with a table the `count` matrices
+/// y = W x for Q2_K, Q3_K, Q5_K and Q6_K matrices (ggml types 10, 11, 13, 14): one at w, or with a table the `count` matrices
 /// table[ids[j]] + offset times the vectors x + j / x_every * x_stride into y + j * y_stride (MmvqIds).
 struct KProduct {
     const void* w = nullptr;

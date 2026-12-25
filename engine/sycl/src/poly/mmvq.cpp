@@ -1109,7 +1109,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     check(ggml_type, n_in, n_out);
     if (ncols == 1 && ggml_type == 8 && xe2::q8_many(q(stream).q, &weights, &x_q8_1, &y, &n_out, 1, n_in)) return;
     if (ncols == 1 && ggml_type == 39 && xe2::mxfp4_slots(q(stream).q, &weights, &x_q8_1, &y, 1, n_in, n_out)) return;
-    if (ncols == 1 && (ggml_type == 10 || ggml_type == 11 || ggml_type == 14)) {
+    if (ncols == 1 && (ggml_type == 10 || ggml_type == 11 || ggml_type == 13 || ggml_type == 14)) {
         xe2::KProduct p;
         p.w = weights, p.x = x_q8_1, p.y = y;
         if (xe2::k_product(q(stream).q, ggml_type, p, n_in, n_out)) return;
@@ -1156,7 +1156,7 @@ bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int
         by_type(ggml_type, [&](auto t) { launch_ids_grouped<t()>(m, grp, count, n_in, n_out, stream); });
         return true;
     }
-    if (ggml_type == 10 || ggml_type == 11 || ggml_type == 14) {
+    if (ggml_type == 10 || ggml_type == 11 || ggml_type == 13 || ggml_type == 14) {
         const xe2::KProduct p{nullptr, ids.table, ids.ids, ids.offset, ids.x, ids.x_stride, ids.x_every, ids.y, ids.y_stride, count};
         if (xe2::k_product(q(stream).q, ggml_type, p, n_in, n_out)) return true;
     }
