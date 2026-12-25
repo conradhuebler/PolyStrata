@@ -492,6 +492,20 @@ void xe2_bits() {
             const auto ha = a.host(), hb = b.host();
             same(("  the same, " + std::to_string(c) + " columns").c_str(), std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0);
         }
+        {   // matrices of other heights and one input in a launch: the bits of each alone, and nothing past their ends
+            const int o[4] = {k.out, 32, k.out / 2, 4}, gap = 16;
+            const void* ws[4];
+            float *ya[4], *yb[4];
+            size_t all = 0;
+            for (int m = 0; m < 4; ++m) all += size_t(o[m] + gap);
+            Dv<float> a(std::vector<float>(all, 7.0f)), b(std::vector<float>(all, 7.0f));
+            size_t at = 0;
+            for (int m = 0; m < 4; at += size_t(o[m++] + gap)) ws[m] = w.p + step * m, ya[m] = a.p + at, yb[m] = b.p + at;
+            const bool took = native_mmvq_same_x(k.ty, ws, xq.p, ya, o, 4, k.in, nullptr);
+            for (int m = 0; m < 4; ++m) native_mmvq(k.ty, ws[m], xq.p, yb[m], k.in, o[m], 1, nullptr);
+            const auto ha = a.host(), hb = b.host();
+            same("  four matrices in a launch", took && std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0);
+        }
         std::vector<const void*> tab;
         for (int m = 0; m < n; ++m) tab.push_back(w.p + step * m);
         Dv<const void*> dt(tab);

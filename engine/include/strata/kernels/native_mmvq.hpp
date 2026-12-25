@@ -224,6 +224,10 @@ struct NativeMmvqMany {
 /// type, the small-K layout, a packed tensor, the wave layout).
 bool native_mmvq_many_fits(int ggml_type, const NativeMmvqMany& m, int n_in);
 void native_mmvq_many(int ggml_type, const NativeMmvqMany& m, int n_in, void* stream);
+/// SYCL: native_mmvq() of one column for up to 8 matrices of one type and one input in a launch, the same bits.  False:
+/// nothing launched, as there is no such kernel for the type, the sizes or the card.
+bool native_mmvq_same_x(int ggml_type, const void* const* w, const void* x_q8_1, float* const* y, const int* n_out, int count,
+                        int n_in, void* stream);
 #if defined(STRATA_GPU_METAL)
 bool native_mmvq_many_rows_fits(int ggml_type, const NativeMmvqMany& m, int n_in, int rows);
 void native_mmvq_many_rows(int ggml_type, const NativeMmvqMany& m, int n_in, int rows, void* stream);

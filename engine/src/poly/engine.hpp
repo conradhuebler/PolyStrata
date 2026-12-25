@@ -2178,6 +2178,11 @@ protected:
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
+#if defined(STRATA_GPU_SYCL)
+    struct LinOut { const Dev* w; float* y; };
+    /// lin() of up to 8 matrices with one input, quantized at xq: one token's of one type and width are one launch.
+    void lin_same_x(std::initializer_list<LinOut> outs, const float* x, int n, const void* xq);
+#endif
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
                   bool xq_is_half = false, const void* xh_in = nullptr);

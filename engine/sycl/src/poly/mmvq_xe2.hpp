@@ -34,6 +34,8 @@ struct KProduct {
     int count = 1;
 };
 bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
+/// y[i] = W[i] x for up to 8 matrices of one type (q8_many()'s or k_product()'s) in one launch, the bits of each alone.
+bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in);
 
 /// Y = W X for one Q2_K, Q3_K or Q6_K matrix and 2 to 4 columns, back to back in x and y: a column's bits are
 /// k_product()'s.
