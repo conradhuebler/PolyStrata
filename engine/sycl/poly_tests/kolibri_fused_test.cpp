@@ -129,6 +129,24 @@ int main() {
         float *gate = buf(3, 1.0f), *a0 = buf(size_t(rows) * m, 1.0f), *e8 = buf(size_t(rows) * 8 * m, 0.5f), *w8 = buf(size_t(rows) * 8, 0.2f), *r2 = buf(size_t(rows) * m, 3.0f);
         both(("Ornith's gate" + t).c_str(), {{gate, size_t(rows) * 4}}, [&] { gate_sigmoid(w1, x, gate, m, rows, nullptr); },
              [&] { gemv_f32(w1, x, gate, m, 1, 1, rows, nullptr); float* one = tmp; q.fill(one, 1.0f, rows); mul_sigmoid(one, gate, 1, rows, 1, true, nullptr); q.memcpy(gate, one, size_t(rows) * 4); });
+        both(("Ornith's activation, rounding and gate" + t).c_str(), {{gate, size_t(rows) * 4}, {xq, size_t(rows) * ff / 32 * 36}},
+             [&] { swiglu_gate_q8(x, x2, xq, rows * ff, 10.0f, w1, x, gate, m, rows, nullptr); },
+             [&] { swiglu_clamp_q8(x, x2, xq, rows * ff, 10.0f, nullptr); gate_sigmoid(w1, x, gate, m, rows, nullptr); });
+        both(("attention's gates and rounding" + t).c_str(), {{xq, size_t(rows) * 4 * 256 / 32 * 36}}, [&] { mul_sigmoid_q8(x, x2, xq, 256, rows * 4, 512, nullptr); },
+             [&] { q.memcpy(tmp, x, size_t(rows) * 1024 * 4); mul_sigmoid(tmp, x2, 256, rows * 4, 512, false, nullptr); native_quantize_q8_1(tmp, xq, rows * 1024, 1, nullptr); });
+        {
+            long long* at = sycl::malloc_device<long long>(2, q);
+            const long long h[2] = {77, 91};
+            q.memcpy(at, h, 16).wait();
+            both(("gated norms, turns and caches" + t).c_str(), {{y, size_t(rows) * 1024 * 4}, {kc, size_t(cap) * 1024}, {vc, size_t(cap) * 1024}},
+                 [&] { attn_norm_store(x, w1, y, kx, w2, kc, vx, vc, 256, 4, 2, 64, 0.93f, rows, eps, at, 0, nullptr, 512); },
+                 [&] {
+                     head_norm_rope(x, 512, w1, y, 256, 4, 64, 0.93f, 0, rows, eps, nullptr, nullptr, nullptr, 1, at + 1);
+                     head_norm_rope(kx, 256, w2, ky, 256, 2, 64, 0.93f, 0, rows, eps, nullptr, nullptr, nullptr, 1, at + 1);
+                     store_f16_at(ky, kc, 512, at, rows, 0, nullptr), store_f16_at(vx, vc, 512, at, rows, 0, nullptr);
+                 });
+            q.wait(), sycl::free(at, q);
+        }
         const std::vector<Out> all = {{r2, size_t(rows) * m * 4}, {y, size_t(rows) * m * 4}, {xq, size_t(rows) * m / 32 * 36}};
         const auto f = [&] { q.memcpy(tmp, a0, size_t(rows) * m * 4); moe_sum_gate_add_norm_q8(e8, w8, tmp, gate, r2, w2, y, xq, m, 8, rows, eps, nullptr); };
         const auto g1 = [&] { q.memcpy(tmp, a0, size_t(rows) * m * 4); moe_sum_gate_add_norm_q8(e8, w8, tmp, gate, r2, nullptr, nullptr, nullptr, m, 8, rows, eps, nullptr); };

@@ -265,7 +265,12 @@ void swiglu_clamp_q8(const float* gate, const float* up, void* q8, int n, float 
 /// head_norm_rope() of the queries, of the keys straight into an fp16 cache, store_f16_at() of the values;
 void attn_norm_store(const float* qx, const float* wq, float* qy, const float* kx, const float* wk, uint16_t* kc,
                      const float* vx, uint16_t* vc, int dim, int n_head, int n_kv, int n_rot, float theta_scale, int rows,
-                     float eps, const long long* at, int ring, void* stream);
+                     float eps, const long long* at, int ring, void* stream, int q_stride = 0);   ///< qx's heads, 0: dim apart
+/// mul_sigmoid() of x with a gate a value and native_quantize_q8_1() of the products (x stays);
+void mul_sigmoid_q8(const float* x, const float* g, void* q8, int n, int rows, int g_stride, void* stream);
+/// swiglu_clamp_q8() of n values, and gate_sigmoid() of w and x (nx inputs, a gate a row) into g;
+void swiglu_gate_q8(const float* gate, const float* up, void* q8, int n, float limit, const float* w, const float* x, float* g,
+                    int nx, int rows, void* stream);
 /// rms_norm() of x, native_add_rms_norm_q8_1() of r plus that (tmp: room for x's norm, not always written);
 void norm_add_norm_q8(const float* x, const float* w1, float* r, const float* w2, float* y, void* yq, float* tmp, int n,
                       int rows, float eps, void* stream);
