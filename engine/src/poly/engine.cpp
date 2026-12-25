@@ -18878,13 +18878,13 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
 }
 
 #if defined(STRATA_GPU_SYCL)
-void Engine::lin_same_x(std::initializer_list<LinOut> outs, const float* x, int n, const void* xq) {
+unsigned Engine::lin_together(std::initializer_list<LinOut> outs, int n, const void* xq) {
     static const bool on = [] {   // STRATA_SYCL_LIN_SAME_X=0: a launch a matrix
         const char* v = std::getenv("STRATA_SYCL_LIN_SAME_X");
         return !(v && v[0] == '0');
     }();
     unsigned done = 0;
-    for (const LinOut* a = outs.begin(); on && n == 1 && xq && a != outs.end(); ++a) {
+    for (const LinOut* a = outs.begin(); on && n >= 1 && n <= 4 && xq && a != outs.end(); ++a) {
         const void* w[8];
         float* y[8];
         int out[8], m = 0;
@@ -18894,8 +18894,12 @@ void Engine::lin_same_x(std::initializer_list<LinOut> outs, const float* x, int 
             if ((done & bit) || b->w->type != a->w->type || b->w->n_in != a->w->n_in || b->w->scale != 1.0f) continue;
             w[m] = b->w->p, y[m] = b->y, out[m++] = (int) b->w->n_out, which |= bit;
         }
-        if (m > 1 && kernels::native_mmvq_same_x((int) a->w->type, w, xq, y, out, m, (int) a->w->n_in, st_)) done |= which;
+        if (m > 1 && kernels::native_mmvq_same_x((int) a->w->type, w, xq, y, out, m, (int) a->w->n_in, st_, n)) done |= which;
     }
+    return done;
+}
+void Engine::lin_same_x(std::initializer_list<LinOut> outs, const float* x, int n, const void* xq) {
+    const unsigned done = lin_together(outs, n, xq);
     for (const LinOut* a = outs.begin(); a != outs.end(); ++a)
         if (!(done >> (a - outs.begin()) & 1u)) lin(*a->w, x, a->y, n, xq);
 }
@@ -18997,7 +19001,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #endif
 #if defined(STRATA_GPU_SYCL)
-    if (n == 1 && xq && w1.type == w2.type && w1.n_in == w2.n_in) return lin_same_x({{&w1, y1}, {&w2, y2}}, x, n, xq);
+    if (n <= 4 && xq && w1.type == w2.type && w1.n_in == w2.n_in && lin_together({{&w1, y1}, {&w2, y2}}, n, xq) == 3u) return;
 #endif
     const bool pair = xq && n >= 2 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f &&
                       w2.scale == 1.0f && !(mmq_ && n >= kStageRows);

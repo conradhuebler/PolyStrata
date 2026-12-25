@@ -84,12 +84,13 @@ bool decode_router_latent(const void* gate_f32, const void* latent_q8, const flo
 /// One token's gdp_conv3_silu_decode() and l2_norm_qk_decode() in one launch: q, k and v one after the other at
 /// out, at state (3 values a channel) and at w (4).
 void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows, int k_rows, int width,
-                           int v_channels, float eps, float q_scale, float k_scale, void* stream);
-/// One token's gdp_recurrence() and gdp_gate_norm_q8() in one launch; false: not this shape, nothing launched.
+                           int v_channels, float eps, float q_scale, float k_scale, void* stream, int rows = 1,
+                           float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
+/// Up to 4 tokens' gdp_recurrence() and gdp_gate_norm_q8() in one launch; false: not this shape, nothing launched.
 bool gdp_recurrence_gate_q8(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                             const float* beta, const float* dt_bias, const float* ssm_a, float* state, const float* gate,
                             const float* ssm_norm, float* y, void* y_q8, int heads, int dim, int v_dim, int r, float eps,
-                            void* stream);
+                            void* stream, int rows = 1, float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
 #endif
 
 /// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.

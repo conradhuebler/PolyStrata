@@ -176,7 +176,7 @@ private:
     void attn_rows(Block& B, int il, int n);
     /// projected: kraw_ and v_ hold the rows' keys and values already.
     void attn_store(Block& B, int64_t pos, int n, bool projected = false);
-    /// The input's queries and gates, and with one token on SYCL its keys and values in the same launch: true then.
+    /// The input's queries and gates, and with up to 4 tokens on SYCL its keys and values in the same launch: true then.
     bool attn_project(Block& B, int n);
     void store_ring(Block& B, int64_t pos, int n, const float* k, const float* v);
     void attn_run(Block& B, int il, int64_t pos, int n, bool whole);

@@ -1108,9 +1108,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  void* stream) {
     check(ggml_type, n_in, n_out);
     if (ncols == 1 && ggml_type == 8 && xe2::q8_many(q(stream).q, &weights, &x_q8_1, &y, &n_out, 1, n_in)) return;
-    if (ncols > 1 && ggml_type == 8 && xe2::q8_cols(q(stream).q, weights, x_q8_1, y, n_in, n_out, ncols)) return;
+    if (ncols > 1 && ggml_type == 8 && xe2::q8_cols(q(stream).q, &weights, x_q8_1, &y, &n_out, 1, n_in, ncols)) return;
     if (ncols > 1 && (ggml_type == 10 || ggml_type == 11 || ggml_type == 14) &&
-        xe2::k_cols(q(stream).q, ggml_type, weights, x_q8_1, y, n_in, n_out, ncols)) return;
+        xe2::k_cols(q(stream).q, ggml_type, &weights, x_q8_1, &y, &n_out, 1, n_in, ncols)) return;
     if (ncols == 1 && ggml_type == 39 && xe2::mxfp4_slots(q(stream).q, &weights, &x_q8_1, &y, 1, n_in, n_out)) return;
     if (ncols == 1 && (ggml_type == 10 || ggml_type == 11 || ggml_type == 13 || ggml_type == 14)) {
         xe2::KProduct p;
@@ -1265,8 +1265,8 @@ void native_mmvq_many(int ggml_type, const NativeMmvqMany& m, int n_in, void* st
     many_launch(&ggml_type, true, m, n_in, stream);
 }
 bool native_mmvq_same_x(int ggml_type, const void* const* w, const void* x_q8_1, float* const* y, const int* n_out, int count,
-                        int n_in, void* stream) {
-    return xe2::same_x(q(stream).q, ggml_type, w, x_q8_1, y, n_out, count, n_in);
+                        int n_in, void* stream, int cols) {
+    return xe2::same_x(q(stream).q, ggml_type, w, x_q8_1, y, n_out, count, n_in, cols);
 }
 bool native_mmvq_mixed_fits(const int* types, const NativeMmvqMany& m, int n_in) {
     return many_fit(types, false, m, n_in);
