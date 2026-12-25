@@ -2139,14 +2139,48 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     const int n = attn_rows(p + blockIdx.y, window, last, &lo), own = int(lo - lo0);
     float* all = score + (size_t(blockIdx.y) * gridDim.x + blockIdx.x) * n_keys;
     float* row = all + own;   // the token's rows of the span
+    // The loops read B values before they use any, so a block has that many loads in flight (a decode
+    // over a long context runs only n_head blocks); each thread still takes its values in the same order, so the
+    // sums and every weight are bit-identical to a plain loop.
+    constexpr int B = 8;
+    const int bd = blockDim.x;
     float mx = -INFINITY;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    {
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) mx = fmaxf(mx, v[u]);
+        }
+        for (; j < n; j += bd) mx = fmaxf(mx, row[j]);
+    }
     mx = block_max(mx, part);
     if (sinks) mx = fmaxf(mx, sinks[blockIdx.x]);
     float sum = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        row[j] = mx == -INFINITY ? 0.0f : expf(row[j] - mx);
-        sum += row[j];
+    {
+        // With `wt` the exponentials are not kept: the weights pass below computes them again, the same values.
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) {
+                v[u] = mx == -INFINITY ? 0.0f : expf(v[u] - mx);
+                sum += v[u];
+            }
+            if (!wt) {
+#pragma unroll
+                for (int u = 0; u < B; ++u) row[j + u * bd] = v[u];
+            }
+        }
+        for (; j < n; j += bd) {
+            const float e = mx == -INFINITY ? 0.0f : expf(row[j] - mx);
+            if (!wt) row[j] = e;
+            sum += e;
+        }
     }
     sum = block_sum(sum, part);
     if (sinks) sum += expf(sinks[blockIdx.x] - mx);
@@ -2166,7 +2200,17 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     const int blocks = (tokens * per + VALUE_QUERIES - 1) / VALUE_QUERIES;
     float* o = wt + (size_t(h / per) * blocks + query / VALUE_QUERIES) * n_keys * VALUE_QUERIES + query % VALUE_QUERIES;
     for (int j = threadIdx.x; j < own; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) o[size_t(own + j) * VALUE_QUERIES] = row[j] * inv;
+    {
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) o[size_t(own + j + u * bd) * VALUE_QUERIES] = (mx == -INFINITY ? 0.0f : expf(v[u] - mx)) * inv;
+        }
+        for (; j < n; j += bd) o[size_t(own + j) * VALUE_QUERIES] = (mx == -INFINITY ? 0.0f : expf(row[j] - mx)) * inv;
+    }
     for (int j = own + n + threadIdx.x; j < span; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
 }
 
