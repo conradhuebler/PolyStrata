@@ -1007,4 +1007,208 @@ bool all_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16
     return true;
 }
 
+// ---- NemoChonk's scores of the keys its attention may choose (nemochonk_kernels.cpp's idx_score4()), on the XMX engines
+//
+// A thread takes four tokens, their 16 queries a lane each, and KT keys, 16 at a time.  The threads of all the tokens over
+// the same keys run next to each other, so the keys come from memory once a call and from the caches after that.  Queries as
+// two halves each, as in BatchKernel.  One token alone stays with idx_score4(): no faster here, and writing lost 1 %.
+namespace {
+struct ScoreKernel {
+    const float *q, *w;
+    const half* keys;
+    float* score;
+    int stride, rows, pos;
+    float wscale;
+    static constexpr int D = 128, KT = 256, T = 4;
+    static constexpr es::properties hints{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        namespace xm = es::xmx;
+        const int blocks = (rows + T - 1) / T, id = int(it.get_global_id(0)), t0 = id % blocks * T, k0 = id / blocks * KT;
+        const int last = pos + (t0 + T < rows ? t0 + T : rows) - 1;   // the block's last token's own key
+        if (k0 > last) return;
+        simd<int, 16 * D / 2> qb = 0, ql = 0;   // for each 16 of the values: 8 pairs by 16 lanes
+        simd<float, 16> wt = 0.0f;
+        unroll<T>([&](auto t) XE_AI {
+            if (t0 + t >= rows) return;
+            wt.template select<4, 1>(4 * t) = simd<float, 4>(es::block_load<float, 4>(w + (t0 + t) * 4, es::properties{es::alignment<4>})) * wscale;
+            unroll<4>([&](auto h) XE_AI {
+                constexpr int lane = 4 * decltype(t)::value + decltype(h)::value;
+                simd<float, D> x = es::block_load<float, D>(q + (size_t(t0 + t) * 4 + h) * D, es::properties{es::alignment<4>});
+                simd<half, D> a = x;
+                qb.template select<D / 2, 16>(lane) = a.template bit_cast_view<int>();
+                a = simd<float, D>(x - simd<float, D>(a));
+                ql.template select<D / 2, 16>(lane) = a.template bit_cast_view<int>();
+            });
+        });
+        const simd<int, 16> iota(0, 1);
+        const unsigned sw = D * 2 - 1, sh = unsigned(last);   // rows past the last key: zeros
+        for (int k = k0; k < k0 + KT && k <= last; k += 16) {
+            simd<float, 256> s = 0.0f;   // a key's 16 lanes
+            unroll<D / 32>([&](auto e) XE_AI {
+                simd<half, 512> r = es::load_2d<half, 16, 16, 2>(keys, sw, sh, sw, 32 * e, k, hints);
+                unroll<2>([&](auto z) XE_AI {
+                    constexpr int d = 2 * decltype(e)::value + decltype(z)::value;
+                    simd<half, 256> b = qb.template bit_cast_view<half>().template select<256, 1>(256 * d);
+                    simd<half, 256> bl = ql.template bit_cast_view<half>().template select<256, 1>(256 * d);
+                    unroll<2>([&](auto u) XE_AI {
+                        simd<half, 128> ka = r.template select<128, 1>(256 * z + 128 * u);
+                        simd<float, 128> x = s.template select<128, 1>(128 * u);
+                        x = xm::dpas<8, 8, float>(x, b, ka);
+                        s.template select<128, 1>(128 * u) = xm::dpas<8, 8, float>(x, bl, ka);
+                    });
+                });
+            });
+            s = es::max<float>(s, simd<float, 256>(0.0f));
+            unroll<16>([&](auto y) XE_AI { s.template select<16, 1>(16 * y) *= wt; });
+            simd<float, 128> a = s.template select<128, 2>(0) + s.template select<128, 2>(1);
+            simd<float, 64> f = a.template select<64, 2>(0) + a.template select<64, 2>(1);   // a key's four tokens
+            unroll<T>([&](auto t) XE_AI {
+                if (t0 + t >= rows) return;
+                const simd<float, 16> v = f.template select<16, 4>(t);
+                float* to = score + size_t(t0 + t) * stride + k;
+                const int own = pos + t0 + t;
+                if (k + 15 <= own) es::block_store<float, 16>(to, v, es::properties{es::alignment<4>});
+                else es::scatter<float, 16>(to, simd<uint32_t, 16>(iota * 4), v, es::simd_mask<16>(iota + k <= own));
+            });
+        }
+    }
+};
+}  // namespace
+
+bool idx_score(sycl::queue& q, const float* qx, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
+               long long pos, float wscale) {
+    static const bool on = [] {   // STRATA_SYCL_IDX_XMX=0: the scores a key a lane
+        const char* v = std::getenv("STRATA_SYCL_IDX_XMX");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || rows < 2 || pos < 0 || pos + rows > (1 << 24) || !aligned(keys, 64) || !aligned(qx, 4) || !aligned(w, 4) || !aligned(score, 4) ||
+        poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    using K = ScoreKernel;
+    const size_t units = size_t((rows + K::T - 1) / K::T) * size_t((pos + rows + K::KT - 1) / K::KT);
+    q.parallel_for(sycl::nd_range<1>(units, 1), sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                   [k = K{qx, w, reinterpret_cast<const half*>(keys), score, score_stride, rows, int(pos), wscale}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
+// ---- the n_top keys with the best scores, in the order of their positions (nemochonk_kernels.cpp's idx_topk())
+//
+// A work-group of 64 threads a token, each with a piece of its scores and 128 of them a load, so many loads are in flight
+// (as CUDA's idx_select_kernel reads 16 a thread before it uses any).  The n_top-th highest score comes 12, 12 and 8 bits at
+// a time from a count in local memory; a level whose bin is taken whole ends it early.
+namespace {
+struct TopKernel {
+    const float* score;
+    int32_t* sel;
+    int stride, sel_stride, n_top, pos;
+    static constexpr int WG = 64, BINS = 4096, SUMS = BINS * 4, SLM = SUMS + WG * 8;
+    // f(first key, its 16 scores as integers of the same order, the lanes in use), for the keys lo .. hi - 1
+    template <class F> XE_AI static void scan(const float* s, int lo, int hi, F&& f) {
+        const auto order = [](simd<float, 16> x) XE_AI {   // -0 as +0
+            x += 0.0f;
+            simd<uint32_t, 16> b = x.template bit_cast_view<uint32_t>(), r = b | 0x80000000u;
+            r.merge(~b, b >= 0x80000000u);
+            return r;
+        };
+        int i = lo;
+        for (; i + 128 <= hi; i += 128) {
+            simd<float, 128> v = es::block_load<float, 128>(s + i, es::properties{es::alignment<4>});
+            unroll<8>([&](auto u) XE_AI { f(i + 16 * u, order(v.template select<16, 1>(16 * u)), es::simd_mask<16>(1)); });
+        }
+        const simd<int, 16> iota(0, 1);
+        for (; i < hi; i += 16) {
+            const es::simd_mask<16> in = iota + i < hi;
+            simd<int, 16> at = iota;
+            at.merge(simd<int, 16>(0), !in);
+            f(i, order(es::gather<float, 16>(s + i, simd<uint32_t, 16>(at * 4))), in);
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        es::slm_init<SLM>();
+        const int t = int(it.get_group(0)), u = int(it.get_local_id(0)), n = pos + t + 1;   // the keys this token sees
+        const float* s = score + size_t(t) * stride;
+        int32_t* out = sel + size_t(t) * sel_stride;
+        const simd<int, 16> iota(0, 1);
+        if (n <= n_top) {
+            for (int i = u * 16; i < n_top; i += WG * 16) {
+                simd<int, 16> x = iota + i;
+                const es::simd_mask<16> in = x < n_top;
+                x.merge(simd<int, 16>(-1), x >= n);
+                es::scatter<int, 16>(out + i, simd<uint32_t, 16>(iota * 4), x, in);
+            }
+            return;
+        }
+        const int per = ((n + WG - 1) / WG + 127) / 128 * 128, lo = u * per < n ? u * per : n, hi = lo + per < n ? lo + per : n;
+        uint32_t cut = 0, mask = 0;
+        int want = n_top;
+        bool whole = false;
+        for (int level = 0; level < 3 && !whole; ++level) {
+            const int bits = level < 2 ? 12 : 8, shift = level == 0 ? 20 : level == 1 ? 8 : 0;
+            es::slm_block_store<int, 64>(u * 256, simd<int, 64>(0), es::properties{es::alignment<16>});
+            es::barrier();
+            scan(s, lo, hi, [&](int, simd<uint32_t, 16> k, es::simd_mask<16> in) XE_AI {
+                const es::simd_mask<16> mine = in & ((k & mask) == cut);
+                es::slm_atomic_update<es::atomic_op::inc, uint32_t, 16>(simd<uint32_t, 16>(((k >> shift) & ((1u << bits) - 1)) * 4), mine);
+            });
+            es::barrier();
+            // the bin of the want-th from the top: among the threads' sums of 64 bins, then in those 64
+            simd<int, 64> bins = es::slm_block_load<int, 64>(u * 256, es::properties{es::alignment<16>});
+            es::slm_block_store<int, 1>(SUMS + u * 4, simd<int, 1>(es::reduce<int>(bins, std::plus<>())));
+            es::barrier();
+            const auto find = [&](simd<int, 64> c) XE_AI {   // and `want` less those above it
+                int at = 63;
+                for (; at > 0 && int(c[at]) < want; --at) want -= int(c[at]);
+                return at;
+            };
+            const int part = find(es::slm_block_load<int, 64>(SUMS, es::properties{es::alignment<16>}));
+            simd<int, 64> c = es::slm_block_load<int, 64>(part * 256, es::properties{es::alignment<16>});
+            const int at = find(c);
+            cut |= uint32_t(part * 64 + at) << shift;
+            mask |= ((1u << bits) - 1) << shift;
+            whole = int(c[at]) == want && cut > 0;
+            es::barrier();
+        }
+        if (whole) cut -= 1, want = 0;   // every key from the bin's first on
+        // the keys above the cut, and the first `want` on it
+        simd<int, 16> above = 0, on = 0;
+        scan(s, lo, hi, [&](int, simd<uint32_t, 16> k, es::simd_mask<16> in) XE_AI {
+            above.merge(above + 1, in & (k > cut));
+            on.merge(on + 1, in & (k == cut));
+        });
+        simd<int, 2> mine;
+        mine[0] = es::reduce<int>(above, std::plus<>()), mine[1] = es::reduce<int>(on, std::plus<>());
+        es::slm_block_store<int, 2>(SUMS + u * 8, mine);
+        es::barrier();
+        simd<int, 128> all = es::slm_block_load<int, 128>(SUMS, es::properties{es::alignment<16>});
+        const simd<int, 64> id(0, 1);
+        simd<int, 64> a = all.template select<64, 2>(0), e = all.template select<64, 2>(1);
+        a.merge(simd<int, 64>(0), id >= u), e.merge(simd<int, 64>(0), id >= u);
+        const int e0 = es::reduce<int>(e, std::plus<>());
+        int at = es::reduce<int>(a, std::plus<>()) + (e0 < want ? e0 : want), left = want - e0;
+        scan(s, lo, hi, [&](int i, simd<uint32_t, 16> k, es::simd_mask<16> in) XE_AI {
+            const uint32_t eq = es::pack_mask(es::simd_mask<16>(in & (k == cut)));
+            for (uint32_t m = es::pack_mask(es::simd_mask<16>(in & (k >= cut))); m; m &= m - 1) {
+                const int j = int(es::fbl(m));
+                if (eq >> j & 1 && left-- <= 0) continue;
+                es::block_store<int, 1>(out + at++, simd<int, 1>(i + j));
+            }
+        });
+    }
+};
+}  // namespace
+
+bool idx_topk(sycl::queue& q, const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, long long pos, int rows) {
+    static const bool on = [] {   // STRATA_SYCL_TOPK_ESIMD=0: the selection a score a lane
+        const char* v = std::getenv("STRATA_SYCL_TOPK_ESIMD");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || rows < 1 || n_top < 1 || pos < 0 || pos + rows > (1 << 24) || !aligned(score, 4) || !aligned(sel, 4) ||
+        poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    using K = TopKernel;
+    q.parallel_for(sycl::nd_range<1>(size_t(rows) * K::WG, K::WG),
+                   [k = K{score, sel, score_stride, sel_stride, n_top, int(pos)}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
 }  // namespace strata::poly::xe2

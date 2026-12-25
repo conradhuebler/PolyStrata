@@ -681,6 +681,7 @@ void idx_score_f16(const float* qx, const float* w, const uint16_t* keys, float*
 void idx_score4(const float* qx, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
                 int64_t pos, float wscale, void* stream) {
     if (rows <= 0 || pos + rows <= 0) return;
+    if (xe2::idx_score(q(stream).q, qx, w, keys, score, score_stride, rows, (long long) pos, wscale)) return;
     const size_t tiles = size_t(pos + rows + 31) / 32;
     q(stream).parallel_for(sycl::nd_range<2>({size_t(rows), tiles * 32}, {1, 32}), [=](sycl::nd_item<2> it) STRATA_SG32 {
         const size_t tok = it.get_group(0), p = it.get_global_id(1);
@@ -707,6 +708,7 @@ void idx_score4(const float* qx, const float* w, const uint16_t* keys, float* sc
 void idx_topk(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int64_t pos, int rows,
               void* stream) {
     if (rows <= 0) return;
+    if (xe2::idx_topk(q(stream).q, score, score_stride, sel, sel_stride, n_top, (long long) pos, rows)) return;
     constexpr int T = 512, SG = T / 32;
     q(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<int, 1> lh(sycl::range<1>(SG * 256), h);
