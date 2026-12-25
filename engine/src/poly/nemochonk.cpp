@@ -123,6 +123,29 @@ int64_t arr_at(const MetaValue* v, int il, const char* what) {
     }
     return (int64_t) v->u;
 }
+
+// STRATA_SYCL_NEMO_CROSS=0: on two cards, a layer's experts stay on the card that runs the layer.
+bool cross_on() {
+#if defined(STRATA_GPU_SYCL)
+    const char* v = std::getenv("STRATA_SYCL_NEMO_CROSS");
+    return !(v && v[0] == '0');
+#else
+    return false;
+#endif
+}
+
+// STRATA_SYCL_NEMO_PREROUTE=0: a prompt batch's router and latent input wait for the mixer again.
+bool pre_route_on() {
+#if defined(STRATA_GPU_SYCL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_NEMO_PREROUTE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 }  // namespace
 
 // ---------------------------------------------------------------- geometry / loading
@@ -358,6 +381,7 @@ void Nemochonk::load_layer(int il) {
 void Nemochonk::on_loaded() {
     // The whole layer has already run inside layer_head(); the base MoE dispatcher must not run a second time.
     for (Layer& L : layers_) L.moe = false;
+    if (split_root_ && !next_) const_cast<Nemochonk*>(static_cast<const Nemochonk*>(split_root_))->cross_experts();
 }
 
 int Nemochonk::widest() const {
@@ -461,6 +485,8 @@ void Nemochonk::alloc_caches() {
         gqa_max_prompt_rows_ = max_rows;
         h_prompt_in_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt input");
         h_prompt_out_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt output");
+        if (pre_route_on() && n_expert_ > 0)
+            h_prompt_log_ = (float*) hmalloc(max_rows * (size_t) n_expert_ * sizeof(float), "nemochonk prompt router");
     }
     if (!gqa_inited_) {
         gqa_inited_ = true;
@@ -551,9 +577,16 @@ Nemochonk::~Nemochonk() {
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
     if (h_prompt_in_) hfree(h_prompt_in_);
+    if (h_prompt_log_) hfree(h_prompt_log_);
     if (h_prompt_out_) hfree(h_prompt_out_);
     if (gqa_desc_h_) hfree(gqa_desc_h_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
+    if (h_cross_out_) hfree(h_cross_out_);
+    if (cross_card_ >= 0) {
+        OnCard there(cross_card_, true);
+        for (void* p : cross_mem_) cudaFree(p);
+        if (cross_.st) cudaStreamDestroy(cs(cross_.st));
+    }
 #endif
 }
 
@@ -816,6 +849,20 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                "router and latent");
         ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
         kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+    }
+    // A prompt batch's router and latent input depend on the shortcut alone too: ahead of the mixer, so that the host
+    // routes while the card runs it.
+    pre_routed_ = 0;
+    const bool crossed = (size_t) il < crossed_.size() && crossed_[(size_t) il];
+    if (h_prompt_log_ && B.ffn == Ffn::kMoe && (n >= 64 || (n > 1 && crossed)) && (size_t) n <= gqa_max_prompt_rows_ && !prof) {
+        lin(L.gate_inp, shortcut_, rl_, n);
+        lin(B.latent_down, shortcut_, latent_in_, n);
+        ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float), cudaMemcpyDeviceToHost,
+                           cs(st_)), "router");
+        ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "latent input");
+        ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
+        pre_routed_ = n;
     }
     if (B.mixer == Mixer::kGdp) {
         gdp_layer(B, il, n);
@@ -1399,7 +1446,113 @@ void Nemochonk::shared_dec(const Layer& L) {
     }
 }
 
+Nemochonk::ExpertCard Nemochonk::home_experts() const {
+    ExpertCard c;
+    c.st = st_, c.latent_in = latent_in_, c.latent_out = latent_out_, c.xq_lat = xq_lat_;
+    c.dec_hid = dec_hid_, c.dec_out = dec_out_, c.dec_hid_q8 = dec_hid_q8_;
+    c.bat_xq_lat = bat_xq_lat_, c.bat_hid_q8 = bat_hid_q8_, c.bat_hid = bat_hid_, c.bat_out = bat_out_;
+    c.gqa_xq_in = gqa_xq_in_, c.gqa_xq_hid = gqa_xq_hid_, c.gqa_hid = gqa_hid_, c.gqa_delta = gqa_delta_, c.gqa_desc = gqa_desc_;
+    return c;
+}
+
+void Nemochonk::cross_scratch(int card) {
+    h_cross_out_ = (float*) hmalloc((size_t) n_used_ * (size_t) latent_ * sizeof(float), "nemochonk other card's experts");
+    cross_card_ = card;
+    OnCard there(card, true);
+    ck(cudaStreamCreateWithFlags((cudaStream_t*) &cross_.st, cudaStreamNonBlocking), "nemochonk other card's stream");
+    size_t sum = 0;
+    const auto get = [&](size_t bytes) {
+        void* p = nullptr;
+        ck(cudaMalloc(&p, bytes + 256), "nemochonk other card's scratch");
+        cross_mem_.push_back(p), sum += bytes + 256;
+        return p;
+    };
+    const size_t f = sizeof(float), lat = (size_t) latent_, ff = (size_t) n_ff_expert_, used = (size_t) n_used_,
+                 rows = gqa_max_prompt_rows_, chunk = (size_t) kGpuRouteChunk, slots = (size_t) kernels::kMmvqSlotsMax;
+    ExpertCard& c = cross_;
+    c.latent_in = (float*) get(rows * lat * f), c.latent_out = (float*) get(rows * lat * f);
+    c.xq_lat = get(kernels::native_q8_1_bytes(latent_));
+    c.dec_hid = (float*) get(used * ff * f), c.dec_hid_q8 = get(used * kernels::native_q8_1_bytes(n_ff_expert_));
+    c.bat_xq_lat = get(64 * kernels::native_q8_1_bytes(latent_));
+    c.bat_hid = (float*) get(slots * ff * f), c.bat_hid_q8 = get(slots * kernels::native_q8_1_bytes(n_ff_expert_));
+    c.bat_out = (float*) get(slots * lat * f);
+    c.gqa_xq_in = get(prompt_xq_bytes(chunk, latent_)), c.gqa_xq_hid = get(prompt_xq_bytes(chunk, n_ff_expert_));
+    c.gqa_hid = (float*) get(chunk * ff * f), c.gqa_delta = (float*) get(chunk * lat * f);
+    c.gqa_desc = (uint8_t*) get(gqa_desc_bytes_);
+    cross_bytes_ = sum;
+}
+
+// Two cards that hold every expert: each pair of layers, one a card, trades its experts.  A layer's experts read only
+// what its mixer reads, so the other card runs them meanwhile, and neither card holds more than before.  The caches
+// stay as they are from here on (expert_cap_): a slot of one engine now holds an expert of the other's.
+void Nemochonk::cross_experts() {
+    if (!cross_on() || !next_ || static_cast<Nemochonk&>(*next_).next_ || !h_prompt_log_ || opt_.dump) return;
+    Nemochonk& o = static_cast<Nemochonk&>(*next_);
+    const auto whole = [](const Nemochonk& e) {
+        std::vector<int> at;
+        for (int il = e.lo_; il < e.hi_ && il < (int) e.blocks_.size(); ++il) {
+            const Layer& L = e.layers_[(size_t) il];
+            if (e.blocks_[(size_t) il].ffn == Ffn::kMoe && e.gqa_on_ && e.gqa_layer_ok(L) && (int) L.slot.size() == e.n_expert_ &&
+                std::all_of(L.slot.begin(), L.slot.end(), [](const uint8_t* s) { return s != nullptr; }))
+                at.push_back(il);
+        }
+        return at;
+    };
+    const std::vector<int> mine = whole(*this), theirs = whole(o);
+    if (mine.empty() || theirs.empty() || !all_cached() || !o.all_cached()) return;
+    cross_scratch(o.device_), o.cross_scratch(device_);
+    crossed_.assign(layers_.size(), 0), o.crossed_.assign(o.layers_.size(), 0);
+    const double t0 = nemo_now_ms();
+    constexpr int kAtOnce = 32;
+    size_t most = 0;
+    for (int il : mine) most = std::max(most, layers_[(size_t) il].gu2() + layers_[(size_t) il].d_bytes);
+    uint8_t* const a = (uint8_t*) hmalloc(2 * most * kAtOnce, "nemochonk experts' trade");
+    uint8_t* const b = a + most * kAtOnce;
+    int pairs = 0;
+    for (size_t p = 0; p < std::min(mine.size(), theirs.size()); ++p) {
+        Layer &A = layers_[(size_t) mine[p]], &C = o.layers_[(size_t) theirs[p]];
+        const size_t bytes = A.gu2() + A.d_bytes;
+        if (A.gu_type != C.gu_type || A.d_type != C.d_type || A.gu2() != C.gu2() || A.d_bytes != C.d_bytes) continue;
+        for (int e = 0; e < n_expert_; e += kAtOnce) {
+            const int m = std::min(kAtOnce, n_expert_ - e);
+            const auto copy = [&](Nemochonk& on, Layer& L, uint8_t* host, bool up) {
+                OnCard here(on.device_, true);
+                for (int k = 0; k < m; ++k) {
+                    uint8_t* const s = L.slot[(size_t) (e + k)];
+                    uint8_t* const h = host + (size_t) k * bytes;
+                    ck(up ? cudaMemcpyAsync(s, h, bytes, cudaMemcpyHostToDevice, cs(on.st_))
+                          : cudaMemcpyAsync(h, s, bytes, cudaMemcpyDeviceToHost, cs(on.st_)), "nemochonk experts' trade");
+                }
+            };
+            const auto wait = [&] {
+                for (Nemochonk* on : {this, &o}) {
+                    OnCard here(on->device_, true);
+                    ck(cudaStreamSynchronize(cs(on->st_)), "nemochonk experts' trade");
+                }
+            };
+            copy(*this, A, a, false), copy(o, C, b, false), wait();
+            copy(*this, A, b, true), copy(o, C, a, true), wait();
+        }
+        std::swap(A.slot, C.slot);
+        crossed_[(size_t) mine[p]] = 1, o.crossed_[(size_t) theirs[p]] = 1;
+        ++pairs;
+    }
+    hfree(a);
+    for (Nemochonk* e : {this, &o}) e->expert_cap_ = e->cached_, e->freeze_experts_ = true;
+    std::fprintf(stderr, "strata-poly: nemochonk: the experts of %d layers a card run on the other card (%.0f MiB of scratch "
+                 "a card, traded in %.1f s)\n", pairs, (double) cross_bytes_ / 1048576.0, (nemo_now_ms() - t0) / 1000.0);
+}
+
+// The other card's sums of n values, by way of the host, into this card's latent_out_.
+void Nemochonk::cross_back(size_t n) {
+    ck(cudaMemcpyAsync(h_prompt_out_, cross_.latent_out, n * sizeof(float), cudaMemcpyDeviceToHost, cs(cross_.st)), "latent out");
+    ck(cudaStreamSynchronize(cs(cross_.st)), "the other card's experts");
+    ck(cudaMemcpyAsync(latent_out_, h_prompt_out_, n * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "latent out");
+}
+
 void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
+    const bool crossed = (size_t) il < crossed_.size() && crossed_[(size_t) il];
+    const ExpertCard X = crossed ? cross_ : home_experts();
     Layer& L = layers_[(size_t) il];
     const int pmode = nprof().mode;
     const bool ps = pmode == 1;
@@ -1452,30 +1605,35 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
             std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
+            // on the other card the latent input comes from the host's copy, and the outputs go back to host memory
+            if (crossed) kernels::native_quantize_q8_1(h_dec_lat_, X.xq_lat, latent_, 1, X.st);
+            float* const out = crossed ? h_cross_out_ : X.dec_out;
             kernels::MmvqSlots up{}, down{};
             for (int j = 0; j < nc; ++j) {
                 up.w[j] = L.slot[(size_t) cid[j]];
-                up.x[j] = xq_lat_;
-                up.y[j] = dec_hid_ + (size_t) j * (size_t) n_ff_expert_;
+                up.x[j] = X.xq_lat;
+                up.y[j] = X.dec_hid + (size_t) j * (size_t) n_ff_expert_;
             }
-            const bool one_up = nc > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc, latent_, n_ff_expert_, st_);
+            const bool one_up = nc > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc, latent_, n_ff_expert_, X.st);
             if (!one_up)
                 for (int j = 0; j < nc; ++j)
-                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
-            nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, nc * n_ff_expert_, 16.0f, st_);
+                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, X.st);
+            nemochonk::sqrelu_q8_1(X.dec_hid, X.dec_hid_q8, nc * n_ff_expert_, 16.0f, X.st);
             const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
             for (int j = 0; j < nc; ++j) {
                 down.w[j] = (const uint8_t*) L.slot[(size_t) cid[j]] + L.gu2();
-                down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) j * q8h;
-                down.y[j] = dec_out_ + (size_t) j * (size_t) latent_;
+                down.x[j] = (const uint8_t*) X.dec_hid_q8 + (size_t) j * q8h;
+                down.y[j] = out + (size_t) j * (size_t) latent_;
             }
             const bool one_down =
-                nc > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc, n_ff_expert_, latent_, st_);
+                nc > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc, n_ff_expert_, latent_, X.st);
             if (!one_down)
                 for (int j = 0; j < nc; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
-                                         st_);
+                                         X.st);
+            if (crossed) ck(cudaStreamSynchronize(cs(X.st)), "the other card's experts");
         }
+        const float* const gpu_out = crossed ? h_cross_out_ : dec_out_;
         if (pmode) {
             if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
             nemo_prof_add(21, nemo_now_ms() - g0);
@@ -1496,17 +1654,17 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         const double o0 = pmode ? nemo_now_ms() : 0.0;
         bool fused_epilogue = false;
         if ((nc > 0 || cpu_any) && float_matrix(B.latent_up.type)) {
-            nemochonk::decode_moe_combine_norm(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
+            nemochonk::decode_moe_combine_norm(gpu_out, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                fp(B.routed_norm), latent_out_, latent_, rms_eps_, st_);
             lin(B.latent_up, latent_out_, h_, 1);
             if (!B.hc_ffn_mix.p) axpy(h_, 1.0f, fo_, n_embd_, true, st_);
         } else {
             if ((nc > 0 || cpu_any) && B.hc_ffn_mix.p && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
                 fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
-                    dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
+                    gpu_out, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
                     fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
             if (!fused_epilogue && (nc > 0 || cpu_any)) {
-                nemochonk::decode_moe_combine_norm_q8(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
+                nemochonk::decode_moe_combine_norm_q8(gpu_out, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                       fp(B.routed_norm), xq_lat_, latent_, rms_eps_, st_);
                 lin(B.latent_up, latent_out_, h_, 1, xq_lat_);
                 if (!B.hc_ffn_mix.p) axpy(h_, 1.0f, fo_, n_embd_, true, st_);
@@ -1532,18 +1690,28 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
 
     // Router logits on the pre-mixer normed shortcut.
     const double rt0 = pmode ? nemo_now_ms() : 0.0;
-    lin(L.gate_inp, shortcut_, rl_, n);
     const size_t ne = (size_t) n_expert_;
-    std::vector<float> hlog((size_t) n * ne);
-    ck(cudaMemcpyAsync(hlog.data(), rl_, hlog.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
-    ck(cudaStreamSynchronize(cs(st_)), "router");
+    const bool pre = pre_routed_ == n;   // layer_head() launched these ahead of the mixer
+    pre_routed_ = 0;
+    std::vector<float> hlog_own;
+    const float* hlog = h_prompt_log_;
+    if (pre) {
+        ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "router");
+    } else {
+        lin(L.gate_inp, shortcut_, rl_, n);
+        hlog_own.resize((size_t) n * ne);
+        hlog = hlog_own.data();
+        ck(cudaMemcpyAsync(hlog_own.data(), rl_, hlog_own.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "router");
+        ck(cudaStreamSynchronize(cs(st_)), "router");
+    }
     const double rh0 = pmode ? nemo_now_ms() : 0.0;
     std::vector<int32_t> ids((size_t) n * (size_t) n_used_);
     std::vector<float> ws((size_t) n * (size_t) n_used_);
     const auto route_one = [&](int t) {
         static thread_local std::vector<float> tmp;
         if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
-        route(il, hlog.data() + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
+        route(il, hlog + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
               ws.data() + (size_t) t * n_used_, tmp.data());
     };
     if (workers_ && n >= 64)
@@ -1555,7 +1723,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         nemo_prof_add(27, nemo_now_ms() - rh0);
     }
 
-    lin(B.latent_down, shortcut_, latent_in_, n);
+    if (!pre) lin(B.latent_down, shortcut_, latent_in_, n);
 
     if (n >= 64) {
         // Prompt batch: uncached experts run grouped on the CPU; VRAM-resident experts and a streamed subset of
@@ -1566,8 +1734,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         const double ex0 = pmode ? nemo_now_ms() : 0.0;
         float* lin_h = h_prompt_in_;
         float* lat_h = h_prompt_out_;
-        ck(cudaMemcpyAsync(lin_h, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
-        ck(cudaStreamSynchronize(cs(st_)), "latent input");
+        if (!pre) {
+            ck(cudaMemcpyAsync(lin_h, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
+            ck(cudaStreamSynchronize(cs(st_)), "latent input");
+        }
         const double cp0 = pmode ? nemo_now_ms() : 0.0;
         const bool use_gpu = gqa_on_ && gqa_layer_ok(L) && gqa_desc_ != nullptr &&
                              (size_t) n <= gqa_max_prompt_rows_ && (L.gu2() % 16) == 0 &&
@@ -1825,7 +1995,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         const int n_stream_chunks = n_total_chunks - n_res_chunks;
         auto launch_chunk = [&](int ci) {
             const PromptChunk& pc = g_chunks_[(size_t) ci];
-            uint8_t* ch = gqa_desc_ + (size_t) ci * gqa_desc_chunk_bytes_;
+            uint8_t* ch = X.gqa_desc + (size_t) ci * gqa_desc_chunk_bytes_;
             const int32_t* bounds = (const int32_t*) (ch + gqa_off_bounds_);
             const int64_t* at_up = (const int64_t*) (ch + gqa_off_at_up_);
             const int64_t* at_down = (const int64_t*) (ch + gqa_off_at_down_);
@@ -1834,23 +2004,25 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
             const int32_t* pos_idx = (const int32_t*) (ch + gqa_off_pos_idx_);
             const float* pos_w = (const float*) (ch + gqa_off_pos_w_);
             const void* wbase = (const void*) pc.base;
-            nemochonk::i8_quantize_q8(latent_in_, rtok, latent_, pc.rows, latent_, gqa_xq_in_, st_);
-            if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, gqa_xq_in_,
-                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_hid_, n_ff_expert_,
-                                             st_, nullptr, at_up))
+            nemochonk::i8_quantize_q8(X.latent_in, rtok, latent_, pc.rows, latent_, X.gqa_xq_in, X.st);
+            if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, X.gqa_xq_in,
+                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, X.gqa_hid, n_ff_expert_,
+                                             X.st, nullptr, at_up))
                 throw std::runtime_error("nemochonk: grouped prompt up failed");
-            nemochonk::sqrelu_i8_quantize_q8(gqa_hid_, pc.rows, n_ff_expert_, gqa_xq_hid_, 16.0f, st_);
-            if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_,
-                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_,
+            nemochonk::sqrelu_i8_quantize_q8(X.gqa_hid, pc.rows, n_ff_expert_, X.gqa_xq_hid, 16.0f, X.st);
+            if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, X.gqa_xq_hid,
+                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, X.gqa_delta, latent_, X.st,
                                              nullptr, at_down))
                 throw std::runtime_error("nemochonk: grouped prompt down failed");
-            nemochonk::gqa_reduce(gqa_delta_, tok_off, pos_idx, pos_w, n, latent_, latent_out_, st_);
+            nemochonk::gqa_reduce(X.gqa_delta, tok_off, pos_idx, pos_w, n, latent_, X.latent_out, X.st);
         };
         if (n_total_chunks > 0) {
-            ck(cudaMemcpyAsync(gqa_desc_, gqa_desc_h_, (size_t) n_total_chunks * gqa_desc_chunk_bytes_,
-                               cudaMemcpyHostToDevice, cs(st_)),
+            ck(cudaMemcpyAsync(X.gqa_desc, gqa_desc_h_, (size_t) n_total_chunks * gqa_desc_chunk_bytes_,
+                               cudaMemcpyHostToDevice, cs(X.st)),
                "prompt gpu descriptors");
-            ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
+            if (crossed)
+                ck(cudaMemcpyAsync(X.latent_in, lin_h, nl * sizeof(float), cudaMemcpyHostToDevice, cs(X.st)), "latent input");
+            ck(cudaMemsetAsync(X.latent_out, 0, nl * sizeof(float), cs(X.st)), "latent out zero");
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
         }
         static const bool route_stats = [] {
@@ -1917,7 +2089,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
                          copy_elapsed.load(std::memory_order_relaxed), nemo_now_ms() - join_t0);
         if (copy_err != cudaSuccess) ck(copy_err, "streamed expert copy");
         for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
-        if (n_total_chunks > 0) {
+        if (crossed) {   // every expert is on the other card: no streamed ones and none on the CPU
+            if (n_total_chunks > 0) cross_back(nl);
+            else ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
+        } else if (n_total_chunks > 0) {
             if (cpu_any) {
                 ck(cudaMemcpyAsync(gqa_cpu_dev_, lat_h, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
                    "latent cpu");
@@ -1943,7 +2118,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         return;
     }
 
-    ck(cudaMemsetAsync(latent_out_, 0, (size_t) n * (size_t) latent_ * sizeof(float), cs(st_)), "latent out");
+    const size_t few = (size_t) n * (size_t) latent_;
+    if (crossed) {
+        if (!pre) {
+            ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, few * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
+            ck(cudaStreamSynchronize(cs(st_)), "latent input");
+        }
+        ck(cudaMemcpyAsync(X.latent_in, h_prompt_in_, few * sizeof(float), cudaMemcpyHostToDevice, cs(X.st)), "latent input");
+    }
+    ck(cudaMemsetAsync(X.latent_out, 0, few * sizeof(float), cs(X.st)), "latent out");
 
     // A few rows (--batch's step, the end of a prompt): the cached experts of all the rows go through the slots
     // launches, up to 32 routes each, as decode's one row does; the CPU's experts read the latent rows meanwhile.
@@ -1988,8 +2171,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         const size_t q8l = kernels::native_q8_1_bytes(latent_), q8h = kernels::native_q8_1_bytes(n_ff_expert_);
         for (int r0 = 0; r0 < n; r0 += kernels::kMmvqSlotsMax) {
             const int m = std::min(kernels::kMmvqSlotsMax, n - r0);
-            kernels::native_quantize_q8_1(latent_in_ + (size_t) r0 * (size_t) latent_,
-                                          (uint8_t*) bat_xq_lat_ + (size_t) r0 * q8l, latent_, m, st_);
+            kernels::native_quantize_q8_1(X.latent_in + (size_t) r0 * (size_t) latent_,
+                                          (uint8_t*) X.bat_xq_lat + (size_t) r0 * q8l, latent_, m, X.st);
         }
         for (size_t c0 = 0; c0 < gpu_routes.size(); c0 += (size_t) kernels::kMmvqSlotsMax) {
             const int cnt = (int) std::min<size_t>((size_t) kernels::kMmvqSlotsMax, gpu_routes.size() - c0);
@@ -1997,33 +2180,34 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
             for (int j = 0; j < cnt; ++j) {
                 const SmallRoute& R = gpu_routes[c0 + (size_t) j];
                 up.w[j] = L.slot[(size_t) R.e];
-                up.x[j] = (const uint8_t*) bat_xq_lat_ + (size_t) R.t * q8l;
-                up.y[j] = bat_hid_ + (size_t) j * (size_t) n_ff_expert_;
+                up.x[j] = (const uint8_t*) X.bat_xq_lat + (size_t) R.t * q8l;
+                up.y[j] = X.bat_hid + (size_t) j * (size_t) n_ff_expert_;
             }
-            const bool one_up = cnt > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, cnt, latent_, n_ff_expert_, st_);
+            const bool one_up = cnt > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, cnt, latent_, n_ff_expert_, X.st);
             if (!one_up)
                 for (int j = 0; j < cnt; ++j)
-                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
-            nemochonk::sqrelu_q8_1(bat_hid_, bat_hid_q8_, cnt * n_ff_expert_, 16.0f, st_);
+                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, X.st);
+            nemochonk::sqrelu_q8_1(X.bat_hid, X.bat_hid_q8, cnt * n_ff_expert_, 16.0f, X.st);
             for (int j = 0; j < cnt; ++j) {
                 const SmallRoute& R = gpu_routes[c0 + (size_t) j];
                 down.w[j] = (const uint8_t*) L.slot[(size_t) R.e] + L.gu2();
-                down.x[j] = (const uint8_t*) bat_hid_q8_ + (size_t) j * q8h;
-                down.y[j] = bat_out_ + (size_t) j * (size_t) latent_;
+                down.x[j] = (const uint8_t*) X.bat_hid_q8 + (size_t) j * q8h;
+                down.y[j] = X.bat_out + (size_t) j * (size_t) latent_;
             }
             const bool one_down =
-                cnt > 1 && kernels::native_mmvq_slots((int) L.d_type, down, cnt, n_ff_expert_, latent_, st_);
+                cnt > 1 && kernels::native_mmvq_slots((int) L.d_type, down, cnt, n_ff_expert_, latent_, X.st);
             if (!one_down)
                 for (int j = 0; j < cnt; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
-                                         st_);
+                                         X.st);
             for (int j = 0; j < cnt; ++j) {
                 const SmallRoute& R = gpu_routes[c0 + (size_t) j];
-                axpy(bat_out_ + (size_t) j * (size_t) latent_, R.w, latent_out_ + (size_t) R.t * (size_t) latent_,
-                     latent_, true, st_);
+                axpy(X.bat_out + (size_t) j * (size_t) latent_, R.w, X.latent_out + (size_t) R.t * (size_t) latent_,
+                     latent_, true, X.st);
             }
         }
     }
+    if (crossed) cross_back(few);
     if (small_cpu) {
         const size_t nl = (size_t) n * (size_t) latent_;
         ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "latent input");

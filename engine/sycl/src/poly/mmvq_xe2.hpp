@@ -16,7 +16,7 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
 
-/// y = W x for Q2_K, Q3_K and Q6_K matrices (ggml types 10, 11, 14): one at w, or with a table the `count` matrices
+/// y = W x for Q2_K, Q3_K, Q5_K and Q6_K matrices (ggml types 10, 11, 13, 14): one at w, or with a table the `count` matrices
 /// table[ids[j]] + offset times the vectors x + j / x_every * x_stride into y + j * y_stride (MmvqIds).
 struct KProduct {
     const void* w = nullptr;
@@ -51,8 +51,9 @@ struct NormChain {
 };
 bool norm_chain(sycl::queue& q, const NormChain& c, int n);
 
-/// y = W x for an F32 matrix of 2560 inputs (Kolibri 1's router), gemv_f32()'s bits.
-bool gemv_f32_2560(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out);
+/// y = W x for an F32 matrix of 2560 or 2048 inputs (the routers of Kolibri 1 and Ornith) and up to 8 rows of x, the
+/// bits of strata::poly::gemv_f32().
+bool gemv_f32(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out, int rows);
 
 /// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs rounded to 8 bits.  Whether they take rows
 /// of K values in the room xq: the rows' writers (nemochonk_kernels.cpp) and mxfp4_grouped() ask the same.

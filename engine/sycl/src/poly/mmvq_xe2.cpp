@@ -432,6 +432,49 @@ template <> struct KFmt<14> : KFmtG {   // ql[128], qh[64], scales[16], d
         return finish(f, x, d[0], acc);
     }
 };
+// Q5_K: a lane has 8 values of the chunks 2 p and 2 p + 1 (h = 0, 1)
+template <> struct KFmt<13> {   // d, dmin, scales[12], qh[32], qs[128]
+    static constexpr int BYTES = 176;
+    struct X { simd<int, 32> v[2]; simd<float, 16> d[2]; simd<int, 16> sum[2]; };
+    static XE_AI simd<int, 16> pairs(simd<int, 32> r) { return r.select<16, 2>(0) + r.select<16, 2>(1); }
+    static XE_AI void prepare(const int* p, X& o) {
+        simd<int, 72> raw;
+        load_dwords<72>(p, raw);
+        simd<sycl::half, 8> dh = raw.template bit_cast_view<sycl::half>().template select<8, 18>(0);
+        simd<float, 8> d = dh;
+        unroll<2>([&](auto h) XE_AI {
+            unroll<4>([&](auto c) XE_AI { o.v[h].template select<8, 1>(8 * c) = raw.template select<8, 1>(9 * (2 * c + h) + 1); });
+            o.d[h] = d.replicate_vs_w_hs<4, 2, 4, 0>(h);
+            o.sum[h] = pairs(es::dp4a<int>(simd<int, 32>(0), simd<int, 32>(0x01010101), o.v[h]));
+        });
+    }
+    template <int AT, int N> static XE_AI simd<float, 16> add(simd<uint8_t, N>& w, const X& x, simd<float, 16> acc) {
+        simd<sycl::half, 2> dm = w.template select<4, 1>(AT).template bit_cast_view<sycl::half>();
+        simd<float, 2> df = dm;
+        simd<int, 12> k = w.template select<12, 1>(AT + 4);
+        simd<int, 8> sc, mn;
+        sc.select<4, 1>(0) = k.select<4, 1>(0) & 63;
+        sc.select<4, 1>(4) = (k.select<4, 1>(8) & 15) | ((k.select<4, 1>(0) >> 6) << 4);
+        mn.select<4, 1>(0) = k.select<4, 1>(4) & 63;
+        mn.select<4, 1>(4) = (k.select<4, 1>(8) >> 4) | ((k.select<4, 1>(4) >> 6) << 4);
+        simd<uint8_t, 32> hb = w.template select<32, 1>(AT + 16);
+        simd<uint8_t, 128> qb = w.template select<128, 1>(AT + 48);
+        simd<uint32_t, 8> h8 = hb.template bit_cast_view<uint32_t>();
+        simd<uint32_t, 32> q = qb.template bit_cast_view<uint32_t>(), hi;
+        unroll<4>([&](auto c) XE_AI { hi.template select<8, 1>(8 * c) = h8 >> (2 * int(c)); });
+        simd<float, 16> f[2], m[2];
+        unroll<2>([&](auto h) XE_AI {
+            simd<int, 32> v = ((q >> (4 * int(h))) & 0x0F0F0F0Fu) | (((hi >> int(h)) & 0x01010101u) << 4);
+            f[h] = simd<int, 16>(pairs(es::dp4a<int>(simd<int, 32>(0), v, x.v[h])) * sc.replicate_vs_w_hs<4, 2, 4, 0>(h));
+            m[h] = simd<int, 16>(x.sum[h] * mn.replicate_vs_w_hs<4, 2, 4, 0>(h));
+        });
+        const float ds = df[0], dn = -float(df[1]);
+        const simd<float, 16> d(ds), nd(dn);
+        // rounded as the compiler rounds k_dot() of mmvq.cpp
+        const simd<float, 16> sd = fmadd(x.d[0], f[0], simd<float, 16>(x.d[1] * f[1])), sm = fmadd(x.d[0], m[0], simd<float, 16>(x.d[1] * m[1]));
+        return acc + fmadd(d, sd, simd<float, 16>(nd * sm));
+    }
+};
 template <int TY, int PB, int ROWS> struct KKernel {
     using F = KFmt<TY>;
     static constexpr int PIECE = PB * F::BYTES, STEP = PB % 2 ? 2 : 1;
@@ -475,26 +518,27 @@ template <int TY, int PB, int ROWS> void k_launch(sycl::queue& q, const KProduct
                    [k = KKernel<TY, PB, ROWS>{p, n_in / 256, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
 }
 
-// ---- F32, 2560 inputs: gemv_sg_nw()'s sums (basic.cpp), of 1,024 threads an output.  Thread i's sum is of values i,
-// 1024 + i and 2048 + i; each sub-group's 32 are then added as warp_sum() does, sub-group 0 first.
-struct F32Kernel {
-    static constexpr int N = 2560, R = 2, B = 128;
+// ---- F32, 2560 or 2048 inputs: gemv_sg_nw()'s sums (basic.cpp), of TH = 1,024 or 512 threads an output.  Thread i's sum
+// is of values i, TH + i, 2 TH + i ..; each sub-group's 32 are then added as warp_sum() does, sub-group 0 first.
+template <int N, int TH> struct F32Kernel {
+    static constexpr int R = 2, B = 128;
     const float *w, *x;
     float* y;
-    int threads;
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
-        const int t = int(it.get_global_id(0));
+    int threads;   // a token
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_FUNCTION {
+        const int t = int(it.get_global_id(1)), tok = int(it.get_group(0));
         if (t >= threads) return;
         const float* wr = w + size_t(t) * R * N;
+        const float* xr = x + size_t(tok) * N;
         constexpr es::properties near{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
         unroll<R * N / 64>([&](auto i) XE_AI { es::prefetch<int, 64>(reinterpret_cast<const int*>(wr + 64 * i), near); });
         simd<float, R> s = 0.0f;
-        unroll<1024 / B>([&](auto b) XE_AI {
-            constexpr int at = B * decltype(b)::value, terms = at < N - 2048 ? 3 : 2;
+        unroll<TH / B>([&](auto b) XE_AI {
+            constexpr int at = B * decltype(b)::value, terms = (N - at + TH - 1) / TH;
             simd<float, B> acc[R];
             unroll<terms>([&](auto k) XE_AI {
-                constexpr int o = at + 1024 * decltype(k)::value;
-                simd<float, B> xv = es::block_load<float, B>(x + o, es::properties{es::alignment<8>});
+                constexpr int o = at + TH * decltype(k)::value;
+                simd<float, B> xv = es::block_load<float, B>(xr + o, es::properties{es::alignment<8>});
                 unroll<R>([&](auto r) XE_AI {
                     simd<float, B> wv = es::block_load<float, B>(wr + r * N + o, es::properties{es::alignment<8>});
                     if constexpr (decltype(k)::value == 0) acc[r] = wv * xv;
@@ -507,7 +551,7 @@ struct F32Kernel {
                 });
             });
         });
-        es::block_store<float, R>(y + t * R, s, es::properties{es::alignment<4>});
+        es::block_store<float, R>(y + (size_t(tok) * threads + t) * R, s, es::properties{es::alignment<4>});
     }
 };
 
@@ -640,11 +684,15 @@ bool norm_chain(sycl::queue& q, const NormChain& c, int n) {
     return true;
 }
 
-bool gemv_f32_2560(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out) {
-    if (n_in != F32Kernel::N || n_out < 2 || n_out % F32Kernel::R || !card_ok(q)) return false;
+template <int N, int TH> void f32_launch(sycl::queue& q, const float* w, const float* x, float* y, int threads, int rows) {
+    q.parallel_for(sycl::nd_range<2>({size_t(rows), size_t(threads + WG - 1) / WG * WG}, {1, WG}),
+                   [k = F32Kernel<N, TH>{w, x, y, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+bool gemv_f32(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out, int rows) {
+    if ((n_in != 2560 && n_in != 2048) || n_out < 2 || n_out % 2 || rows < 1 || rows > 8 || !card_ok(q)) return false;
     if (!aligned(w, 8) || !aligned(x, 8) || !aligned(y, 4)) return false;
-    const int threads = n_out / F32Kernel::R;
-    q.parallel_for(sycl::nd_range<1>(size_t(threads + WG - 1) / WG * WG, WG), [k = F32Kernel{w, x, y, threads}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    if (n_in == 2560) f32_launch<2560, 1024>(q, w, x, y, n_out / 2, rows);
+    else f32_launch<2048, 512>(q, w, x, y, n_out / 2, rows);
     return true;
 }
 
@@ -696,6 +744,10 @@ bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out) {
     } else if (ty == 11 && n_in == 6144) k_launch<11, 4, 2>(q, p, n_in, n_out);
     else if (ty == 11 && n_in == 512) k_launch<11, 2, 4>(q, p, n_in, n_out);
     else if (ty == 14 && n_in == 2560) k_launch<14, 2, 4>(q, p, n_in, n_out);
+    // (IQ4_XS, its values looked up in a table in registers, was slower than mmvq.cpp's kernel: 122.7 against 124.6 tok/s)
+    else if (ty == 13 && (n_in == 512 || n_in == 2048)) k_launch<13, 2, 2>(q, p, n_in, n_out);
+    // Ornith 35B, 1, 2 and 4 rows a thread: 111.7, 109.3, 105.7 tok/s
+    else if (ty == 14 && (n_in == 512 || n_in == 2048 || n_in == 4096)) k_launch<14, 2, 1>(q, p, n_in, n_out);
     else return false;
     return true;
 }

@@ -251,6 +251,8 @@ bool gemv_sg_rows(const W* w, const float* x, float* y, int n_in, int n_out, int
 
 template <class W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    if constexpr (std::is_same_v<W, float>)
+        if (rows_per_x == n_out && kernels::xe2::gemv_f32(strata::sycl_dev::q(stream).q, w, x, y, n_in, n_out, rows)) return;
     // Which way, by the outputs (all give gemv()'s bits).  On an Arc B390, weights from DRAM: a sub-group an output reads
     // a wide matrix faster (2048 x 8192 BF16: one token 459 -> 327 us, two 645 -> 433), but leaves few outputs to few
     // sub-groups (2048 x 1: 4.0 -> 19.5 us; 2048 x 128 BF16: 11.2 -> 13.7) and, a window's tokens 4 a work-group, loses
@@ -282,8 +284,6 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
         if (pick && n_out >= 2048 && gemv_sg_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream)) return;
         return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
     }
-    if constexpr (std::is_same_v<W, float>)
-        if (rows == 1 && rows_per_x == n_out && kernels::xe2::gemv_f32_2560(strata::sycl_dev::q(stream).q, w, x, y, n_in, n_out)) return;
     if (rows == 1 && (n_out >= 256 || !pick) &&
         gemv_sg(w, (const W*) nullptr, x, y, (float*) nullptr, n_in, n_out, 0, rows_per_x, 1, stream))
         return;
@@ -1563,8 +1563,8 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const long long keys = at ? room : (long long) pos + rows;
     const size_t cap = score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0;
     const long long p = (long long) pos;
-    if (dim == 128 && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
-        xe2::attend128(strata::sycl_dev::q(stream).q, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
+    if ((dim == 128 || dim == 256) && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
+        xe2::attend(strata::sycl_dev::q(stream).q, dim, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
                        ring, whole, at, keys))
         return;
     const auto span_of = [&](long long base, long long most) {
