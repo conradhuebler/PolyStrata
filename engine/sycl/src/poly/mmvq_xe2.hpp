@@ -9,7 +9,8 @@ namespace strata::kernels::xe2 {
 /// STRATA_SYCL_XE2_MMVQ=0 turns these kernels off; a test may switch them.
 bool& on();
 
-/// y[i] = W[i] x[i] for `count` Q8_0 matrices of 3072 inputs in one launch.  False: not these shapes or this card.
+/// y[i] = W[i] x[i] for up to 8 Q8_0 matrices in one launch, of 512, 1536, 2560, 3072, 3584, 4096, 6144 or 12288
+/// inputs.  False: not these shapes or this card.
 bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, const int* n_out, int count,
              int n_in);
 /// y[i] = W[i] x[i] for `count` MXFP4 matrices of one shape, 768 or 4096 inputs.
