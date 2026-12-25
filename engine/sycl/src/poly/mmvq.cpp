@@ -1108,6 +1108,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  void* stream) {
     check(ggml_type, n_in, n_out);
     if (ncols == 1 && ggml_type == 8 && xe2::q8_many(q(stream).q, &weights, &x_q8_1, &y, &n_out, 1, n_in)) return;
+    if (ncols > 1 && ggml_type == 8 && xe2::q8_cols(q(stream).q, weights, x_q8_1, y, n_in, n_out, ncols)) return;
     if (ncols == 1 && ggml_type == 39 && xe2::mxfp4_slots(q(stream).q, &weights, &x_q8_1, &y, 1, n_in, n_out)) return;
     if (ncols == 1 && (ggml_type == 10 || ggml_type == 11 || ggml_type == 13 || ggml_type == 14)) {
         xe2::KProduct p;

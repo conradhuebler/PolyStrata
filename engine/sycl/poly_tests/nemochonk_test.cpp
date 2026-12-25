@@ -460,6 +460,15 @@ void xe2_bits() {
         Dv<uint8_t> xq(in / 32 * 36);
         native_quantize_q8_1(x.p, xq.p, in, 1, nullptr);
         run(("ESIMD Q8_0, " + std::to_string(in) + " inputs").c_str(), out, [&, in = in, out = out](float* y) { native_mmvq(8, w.p, xq.p, y, in, out, 1, nullptr); });
+        for (int c : {2, 3, 4}) {   // a window's columns: each the bits of its own product
+            Dv<float> xc(rnd(size_t(in) * c)), a(size_t(out) * c), b(size_t(out) * c);
+            Dv<uint8_t> qc(size_t(in) / 32 * 36 * c);
+            native_quantize_q8_1(xc.p, qc.p, in, c, nullptr);
+            native_mmvq(8, w.p, qc.p, a.p, in, out, c, nullptr);
+            for (int j = 0; j < c; ++j) native_mmvq(8, w.p, qc.p + size_t(in) / 32 * 36 * j, b.p + size_t(out) * j, in, out, 1, nullptr);
+            const auto ha = a.host(), hb = b.host();
+            same(("  the same, " + std::to_string(c) + " columns").c_str(), std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0);
+        }
     }
     struct K { int ty, in, out; size_t bytes, half[2]; };   // where the blocks' scales are
     for (const K& k : {K{10, 2560, 1536, 84, {80, 82}}, K{11, 6144, 640, 110, {108, 108}}, K{11, 512, 2560, 110, {108, 108}}, K{14, 2560, 1024, 210, {208, 208}},
