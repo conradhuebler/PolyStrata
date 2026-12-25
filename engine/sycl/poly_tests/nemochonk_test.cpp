@@ -454,6 +454,13 @@ void xe2_bits() {
         });
         run("ESIMD Q8_0, one matrix", total, [&](float* y) { native_mmvq(8, w.p, xq.p, y, 3072, total, 1, nullptr); });
     }
+    for (const auto& [in, out] : std::vector<std::pair<int, int>>{{512, 2560}, {1536, 4096}, {2560, 6144}, {2560, 508}, {3584, 2560}, {4096, 4096}, {6144, 2560}, {12288, 1028}}) {
+        Dv<B80> w(q80(rnd(size_t(in) * out, 0.02f)));
+        Dv<float> x(rnd(in));
+        Dv<uint8_t> xq(in / 32 * 36);
+        native_quantize_q8_1(x.p, xq.p, in, 1, nullptr);
+        run(("ESIMD Q8_0, " + std::to_string(in) + " inputs").c_str(), out, [&, in = in, out = out](float* y) { native_mmvq(8, w.p, xq.p, y, in, out, 1, nullptr); });
+    }
     struct K { int ty, in, out; size_t bytes, half[2]; };   // where the blocks' scales are
     for (const K& k : {K{10, 2560, 1536, 84, {80, 82}}, K{11, 6144, 640, 110, {108, 108}}, K{11, 512, 2560, 110, {108, 108}}, K{14, 2560, 1024, 210, {208, 208}},
                        K{14, 2048, 4096, 210, {208, 208}}, K{14, 2048, 32, 210, {208, 208}}, K{14, 4096, 2048, 210, {208, 208}}, K{14, 512, 2048, 210, {208, 208}},
