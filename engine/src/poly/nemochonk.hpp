@@ -201,6 +201,22 @@ private:
     void cross_experts();
     void cross_scratch(int card);
     void cross_back(size_t n);
+    void share_head();
+    bool head_two_cards(const Dev& w, const float* x, float* y, int n, const void* xq) override;
+    bool head_shared() const override { return far_head_.w != nullptr; }
+    /// The output's rows from `first` on, in cross_mem_: that card's products of up to kCols rows go by the host.
+    struct FarHead {
+        static constexpr int kCols = 8;
+        const void* w = nullptr;
+        int first = 0;
+        /// The rows this card takes of the first `out`: a few more than half, as the other's come later.
+        static int split(int out) { return (int) ((int64_t) out * 52 / 100) / 64 * 64; }
+        float *x = nullptr, *y = nullptr;       ///< there
+        void* xq = nullptr;
+        float *near = nullptr;                  ///< here: several rows' products of the first outputs
+        float *h_x = nullptr, *h_y = nullptr;   ///< pinned
+        void* ev = nullptr;
+    } far_head_;
     /// Two cards, SYCL: a layer's experts lie on the other card, which runs them while this one runs the mixer.
     ExpertCard cross_;
     int cross_card_ = -1;

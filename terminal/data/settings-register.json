@@ -3985,7 +3985,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24028,
+     "line": 24031,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -22909,7 +22909,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33299,
+     "line": 33302,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
@@ -22981,7 +22981,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22527,
+     "line": 22530,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23014,7 +23014,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22441,
+     "line": 22444,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23047,7 +23047,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22426,
+     "line": 22429,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23080,7 +23080,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22436,
+     "line": 22439,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23116,13 +23116,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22415,
+     "line": 22418,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22533,
+     "line": 22536,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25394,7 +25394,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22310,
+     "line": 22313,
      "backend": "metal",
      "fn": "getenv"
     },
@@ -26169,7 +26169,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33291,
+     "line": 33294,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27745,7 +27745,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 30578,
+     "line": 30581,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -30795,7 +30795,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19278,
+     "line": 19281,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -31463,7 +31463,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19256,
+     "line": 19259,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -31498,7 +31498,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24998,
+     "line": 25001,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -31941,7 +31941,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 30145,
+     "line": 30148,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -32347,7 +32347,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33804,
+     "line": 33807,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -34947,7 +34947,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1601,
+     "line": 1698,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34982,7 +34982,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 920,
+     "line": 924,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35015,7 +35015,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1024,
+     "line": 1028,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35048,7 +35048,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 907,
+     "line": 911,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35081,13 +35081,13 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1298,
+     "line": 1302,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1379,
+     "line": 1383,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35190,7 +35190,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 795,
+     "line": 799,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35223,7 +35223,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2029,
+     "line": 2126,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35256,7 +35256,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 638,
+     "line": 642,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40334,7 +40334,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 34463,
+     "line": 34466,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41868,31 +41868,31 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33112,
+     "line": 33115,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 34322,
+     "line": 34325,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 34328,
+     "line": 34331,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 34437,
+     "line": 34440,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 34456,
+     "line": 34459,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44172,7 +44172,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24720,
+     "line": 24723,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45064,7 +45064,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22524,
+     "line": 22527,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45320,7 +45320,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24659,
+     "line": 24662,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -47838,13 +47838,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33252,
+     "line": 33255,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33257,
+     "line": 33260,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49318,7 +49318,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33278,
+     "line": 33281,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49676,7 +49676,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24258,
+     "line": 24261,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -49713,7 +49713,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24312,
+     "line": 24315,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -50365,7 +50365,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33270,
+     "line": 33273,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50467,7 +50467,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 33015,
+     "line": 33018,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50810,13 +50810,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 28609,
+     "line": 28612,
      "backend": "cuda-hip",
      "fn": "env_every"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 28810,
+     "line": 28813,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -50849,7 +50849,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 28609,
+     "line": 28612,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -50915,7 +50915,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24999,
+     "line": 25002,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -50950,7 +50950,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24998,
+     "line": 25001,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -50983,7 +50983,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24999,
+     "line": 25002,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -51018,13 +51018,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24997,
+     "line": 25000,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 27635,
+     "line": 27638,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -51057,7 +51057,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24996,
+     "line": 24999,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -51092,13 +51092,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 24997,
+     "line": 25000,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 27634,
+     "line": 27637,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -51395,7 +51395,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 28867,
+     "line": 28870,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51434,7 +51434,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 31546,
+     "line": 31549,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51467,7 +51467,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 28870,
+     "line": 28873,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51952,7 +51952,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 23549,
+     "line": 23552,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -67521,7 +67521,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 932,
+     "line": 936,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67543,6 +67543,39 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "NemoChonk on SYCL: =0 launches a decoded token's convolution and norms, recurrence and gate, router and latent rounding one by one (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_NEMO_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 1556,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "0: NemoChonk's output matrix on two SYCL cards is the last card's alone",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68169,7 +68202,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 19272,
+     "line": 19275,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68218,11 +68251,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "defa00ec8e",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "defa00ec8e",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "0: a decoded token's small kernels of Qwen3.5, Qwen3.6 and Ornith on SYCL are launches of their own",

@@ -582,6 +582,10 @@ Nemochonk::~Nemochonk() {
     if (gqa_desc_h_) hfree(gqa_desc_h_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
     if (h_cross_out_) hfree(h_cross_out_);
+    if (far_head_.h_x) hfree(far_head_.h_x);
+    if (far_head_.h_y) hfree(far_head_.h_y);
+    if (far_head_.near) cudaFree(far_head_.near);
+    if (far_head_.ev) cudaEventDestroy((cudaEvent_t) far_head_.ev);
     if (cross_card_ >= 0) {
         OnCard there(cross_card_, true);
         for (void* p : cross_mem_) cudaFree(p);
@@ -1539,8 +1543,101 @@ void Nemochonk::cross_experts() {
     }
     hfree(a);
     for (Nemochonk* e : {this, &o}) e->expert_cap_ = e->cached_, e->freeze_experts_ = true;
+    {
+        OnCard here(o.device_, true);
+        o.share_head();
+    }
     std::fprintf(stderr, "strata-poly: nemochonk: the experts of %d layers a card run on the other card (%.0f MiB of scratch "
                  "a card, traded in %.1f s)\n", pairs, (double) cross_bytes_ / 1048576.0, (nemo_now_ms() - t0) / 1000.0);
+}
+
+// STRATA_SYCL_NEMO_HEAD=0: the output's matrix is the last card's alone.
+static bool far_head_on() {
+    const char* v = std::getenv("STRATA_SYCL_NEMO_HEAD");
+    return !(v && v[0] == '0');
+}
+
+// The output's matrix is read whole for every token (Q8_0: 855 MB) while the first card waits: that card gets
+// a copy of the last rows, if it has the room.
+void Nemochonk::share_head() {
+#if defined(STRATA_GPU_SYCL)
+    const int in = (int) output_.n_in, out = (int) output_.n_out;
+    if (!far_head_on() || cross_card_ < 0 || !output_.p || output_.scale != 1.0f || !kernels::native_mmvq_supported((int) output_.type) ||
+        in % 256 || out < 8192)
+        return;
+    const size_t row = kernels::native_mmvq_weight_bytes((int) output_.type, in, 1), cols = FarHead::kCols;
+    FarHead h;
+    h.first = FarHead::split(out);
+    const int rows = out - h.first;
+    const size_t bytes = row * (size_t) rows, need = bytes + cols * ((size_t) in * 8 + (size_t) rows * 4) + 4096;
+    {
+        OnCard there(cross_card_, true);
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        if (free_b < need + (size_t(512) << 20)) return;
+        const auto get = [&](size_t b) {
+            void* p = nullptr;
+            ck(cudaMalloc(&p, b + 256), "nemochonk the output's rows");
+            cross_mem_.push_back(p);
+            return p;
+        };
+        h.w = get(bytes), h.x = (float*) get(cols * (size_t) in * sizeof(float)), h.y = (float*) get(cols * (size_t) rows * sizeof(float));
+        h.xq = get(kernels::native_q8_1_bytes(in, (int) cols));
+    }
+    constexpr size_t kPart = size_t(64) << 20;
+    uint8_t* const part = (uint8_t*) hmalloc(std::min(kPart, bytes), "nemochonk the output's rows");
+    for (size_t o = 0; o < bytes; o += kPart) {
+        const size_t m = std::min(kPart, bytes - o);
+        ck(cudaMemcpyAsync(part, (const uint8_t*) output_.p + row * (size_t) h.first + o, m, cudaMemcpyDeviceToHost, cs(st_)), "the output's rows");
+        ck(cudaStreamSynchronize(cs(st_)), "the output's rows");
+        OnCard there(cross_card_, true);
+        ck(cudaMemcpyAsync((uint8_t*) const_cast<void*>(h.w) + o, part, m, cudaMemcpyHostToDevice, cs(cross_.st)), "the output's rows");
+        ck(cudaStreamSynchronize(cs(cross_.st)), "the output's rows");
+    }
+    hfree(part);
+    ck(cudaMalloc((void**) &h.near, cols * (size_t) FarHead::split(out) * sizeof(float)), "nemochonk output rows");
+    h.h_x = (float*) hmalloc(cols * (size_t) in * sizeof(float), "nemochonk output rows");
+    h.h_y = (float*) hmalloc(cols * (size_t) rows * sizeof(float), "nemochonk output rows");
+    ck(cudaEventCreateWithFlags((cudaEvent_t*) &h.ev, cudaEventDisableTiming), "nemochonk event");
+    far_head_ = h;
+    std::fprintf(stderr, "strata-poly: nemochonk: %d of the output's %d rows on the other card too (%.0f MiB)\n", rows, out,
+                 (double) need / 1048576.0);
+#endif
+}
+
+bool Nemochonk::head_two_cards(const Dev& w, const float* x, float* y, int n, const void* xq) {
+#if defined(STRATA_GPU_SYCL)
+    const FarHead& h = far_head_;
+    const int in = (int) w.n_in, at = h.first, far = (int) w.n_out - at;
+    if (!h.w || recording_ || n < 1 || n > FarHead::kCols || far < 4096) return false;
+    ck(cudaMemcpyAsync(h.h_x, x, (size_t) n * (size_t) in * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "output rows");
+    ck(cudaEventRecord((cudaEvent_t) h.ev, cs(st_)), "output rows");
+    if (!xq) {
+        kernels::native_quantize_q8_1(x, q8_, in, n, st_);
+        xq = q8_;
+    }
+    kernels::native_mmvq((int) w.type, w.p, xq, n == 1 ? y : h.near, in, at, n, st_);
+    ck(cudaEventSynchronize((cudaEvent_t) h.ev), "output rows");
+    {
+        void* const st = cross_.st;
+        const size_t bytes = (size_t) n * (size_t) far * sizeof(float);
+        ck(cudaMemcpyAsync(h.x, h.h_x, (size_t) n * (size_t) in * sizeof(float), cudaMemcpyHostToDevice, cs(st)), "output rows");
+        kernels::native_quantize_q8_1(h.x, h.xq, in, n, st);
+        kernels::native_mmvq((int) w.type, h.w, h.xq, h.y, in, far, n, st);
+        ck(cudaMemcpyAsync(h.h_y, h.y, bytes, cudaMemcpyDeviceToHost, cs(st)), "output rows");
+        ck(cudaStreamSynchronize(cs(st)), "the other card's output rows");
+    }
+    for (int j = 0; j < n; ++j) {
+        float* const to = y + (size_t) j * (size_t) w.n_out;
+        if (n > 1)
+            ck(cudaMemcpyAsync(to, h.near + (size_t) j * (size_t) at, (size_t) at * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "output rows");
+        ck(cudaMemcpyAsync(to + at, h.h_y + (size_t) j * (size_t) far, (size_t) far * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "output rows");
+    }
+    return true;
+#else
+    (void) w, (void) x, (void) y, (void) n, (void) xq;
+    return false;
+#endif
 }
 
 // The other card's sums of n values, by way of the host, into this card's latent_out_.

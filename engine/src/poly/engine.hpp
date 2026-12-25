@@ -1768,6 +1768,11 @@ protected:
                          bool norm, float w_scale, int32_t* ids, float* w, int bias_from_rank = 0);
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
+    /// lin() of the output's matrix or its first rows, for a family that has some of the rows on another card
+    /// (NemoChonk).  False: nothing was launched, lin() runs all of it.
+    virtual bool head_two_cards(const Dev&, const float*, float*, int, const void*) { return false; }
+    /// Whether it does: a token's output is then not recorded, as the host waits in it.
+    virtual bool head_shared() const { return false; }
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
     /// empty), for a family whose shared expert is a launch or two that a graph launch costs the host more than.
     virtual bool shared_recorded() const { return true; }

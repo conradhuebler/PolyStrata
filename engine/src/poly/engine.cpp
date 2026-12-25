@@ -18872,6 +18872,9 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
+#if defined(STRATA_GPU_SYCL)
+    if (w.p && w.p == output_.p && rows_per_x == 0 && head_two_cards(w, x, y, n, xq)) return;
+#endif
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
@@ -33795,7 +33798,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
     if (want_logits || draft_) {
-        const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
+        const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_ && !head_shared();
         const bool raw_h = draft_ && draft_h_from_residual();
         const int m = draft_ && !raw_h ? n : 1;
         float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
