@@ -132,6 +132,48 @@ int main() {
             }
             sycl::free(dqb, q), sycl::free(dob, q);
         }
+        if (dim == 256) {   // a prompt batch over all keys, on the XMX engines: against the host, an odd and an even number of rows
+            for (const int rows : {69, 70})
+                for (const float amp : {1.5f, 12.0f}) {
+                    std::vector<float> qb(hrow * rows);
+                    for (auto& x : qb) x = amp * nd(g);
+                    auto* dqb = sycl::malloc_device<float>(qb.size(), q);
+                    auto* dob = sycl::malloc_device<float>(qb.size() + hrow, q);
+                    q.memcpy(dqb, qb.data(), qb.size() * 4).wait();
+                    for (long long pos : {0LL, 1LL, 26LL, 480LL, 2500LL, 9000LL}) {
+                        q.fill(dob, 77.0f, qb.size() + hrow).wait();
+                        const bool ran = strata::poly::xe2::all_batch(q, dqb, dk, dv, pos, rows, heads, kv, dim, scale, dob);
+                        std::vector<float> o(qb.size() + hrow);
+                        q.memcpy(o.data(), dob, o.size() * 4).wait();
+                        double worst = 0;
+                        for (int t : {0, 1, 32, 33, rows - 1})
+                            for (int h = 0; h < heads; h += 3) {
+                                std::vector<double> sc, y(dim);
+                                double mx = -1e300, sum = 0;
+                                const auto place = [&](long long key) { return size_t(key) * row_n + size_t(h / (heads / kv)) * dim; };
+                                for (long long key = 0; key <= pos + t; ++key) {
+                                    double d = 0;
+                                    for (int i = 0; i < dim; ++i) d += double(qb[t * hrow + h * dim + i]) * float(sycl::bit_cast<sycl::half>(k[place(key) + i]));
+                                    sc.push_back(d * scale), mx = std::max(mx, d * scale);
+                                }
+                                for (double& x : sc) sum += x = std::exp(x - mx);
+                                for (long long key = 0; key <= pos + t; ++key)
+                                    for (int i = 0; i < dim; ++i) y[i] += sc[key] / sum * float(sycl::bit_cast<sycl::half>(v[place(key) + i]));
+                                for (int i = 0; i < dim; ++i) {
+                                    const double e = std::fabs(y[i] - o[t * hrow + h * dim + i]);
+                                    worst = e <= worst ? worst : e;
+                                }
+                            }
+                        bool past = true;   // nothing written past the last row
+                        for (size_t i = qb.size(); i < o.size(); ++i) past = past && o[i] == 77.0f;
+                        const bool ok = !ran || (worst < 3e-5 && past);
+                        ++checks, bad += !ok;
+                        std::printf("a batch of %d over all keys, from %4lld, queries %.1f: worst %.1e %s\n", rows, pos, amp, worst,
+                                    !ran ? "not this card" : ok ? "ok" : "FAIL");
+                    }
+                    sycl::free(dqb, q), sycl::free(dob, q);
+                }
+        }
         for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) dout, (void*) score, (void*) at}) sycl::free(p, q);
     }
     std::printf("attend_xe2_test: %d checks, %d failed\n", checks, bad);
