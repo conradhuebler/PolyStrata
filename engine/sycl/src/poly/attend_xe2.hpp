@@ -25,4 +25,9 @@ bool bie_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16
 bool window_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, float* out, float scale, int dim, int n_head,
                   int kv_heads, int window, int ring, long long pos, int rows);
 
+// A batch of rows of attention over the keys sel's rows name (-1: none), the first dense_rows over all keys up to their
+// own, 16 heads of 256 values on one KV head (NemoChonk's), on the XMX engines; false if the caller must do it.
+bool sel_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, int top_k,
+               int dense_rows, long long pos, int rows, int n_head, int dim, float scale, float* out);
+
 }  // namespace strata::poly::xe2

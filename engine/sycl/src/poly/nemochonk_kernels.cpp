@@ -9,6 +9,7 @@
 //     CUDA's and as a decoded token's are;
 //   - idx_topk() stands for idx_select(): the same keys, in the order of their positions and not of their scores (the
 //     attention sums over them), without the ranking of every key against every other.
+#include "attend_xe2.hpp"
 #include "dev.hpp"
 #include "mmvq_xe2.hpp"
 
@@ -843,6 +844,9 @@ void attend_launch(const AttArgs a, int top_k, int dense_rows, int64_t pos, int 
 void attend(const float* qx, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel, int sel_stride, int top_k,
             int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out, float*, void* stream) {
     if (rows <= 0) return;
+    if (rows >= 32 && strata::poly::xe2::sel_batch(q(stream).q, qx, k_cache, v_cache, sel, sel_stride, top_k, dense_rows, pos, rows, n_head,
+                                              head_dim, scale, out))
+        return;
     const AttArgs a{qx, reinterpret_cast<const sycl::half*>(k_cache), reinterpret_cast<const sycl::half*>(v_cache), sel,
                     sel_stride, head_dim, scale};
     // a decoded token: its keys in up to 32 parts of 64 or more
