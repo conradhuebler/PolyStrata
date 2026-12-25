@@ -65717,7 +65717,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 741,
+     "line": 995,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65889,7 +65889,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 514,
+     "line": 670,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68461,6 +68461,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_RUNS_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 446,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: a few tokens' attention over all keys without the XMX engines, a key read once for every two or three heads, as before (120,000 keys, one token and four: 1,284 and 6,898 us -> 477 and 591 with it on, Kolibri's heads on one B70).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_SEL_XMX",
    "backends": [
     "sycl"
@@ -68468,7 +68501,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 723,
+     "line": 848,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68534,7 +68567,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 526,
+     "line": 682,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68567,7 +68600,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 267,
+     "line": 416,
      "backend": "sycl",
      "fn": "getenv"
     }
