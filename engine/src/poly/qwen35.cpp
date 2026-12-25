@@ -1069,11 +1069,22 @@ const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
 
 // The rows n tokens from position `pos` leave in an attention layer's caches: each head group's key, normed and
 // turned by the position, and its value.  xn_ and xq_ hold the layer's input.
-void Qwen35::attn_store(Block& B, int64_t pos, int n) {
+bool Qwen35::attn_project(Block& B, int n) {
+#if defined(STRATA_GPU_SYCL)
+    if (n == 1 && xq_) {
+        lin_same_x({{&B.wq, qg_}, {&B.wk, kraw_}, {&B.wv, v_}}, xn_, n, xq_);
+        return true;
+    }
+#endif
+    lin(B.wq, xn_, qg_, n, xq_);
+    return false;
+}
+
+void Qwen35::attn_store(Block& B, int64_t pos, int n, bool projected) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
-    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    if (!projected) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
     if (basinkv_on()) {
@@ -1746,10 +1757,10 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
     {
         SameX same(*this);
-        lin(B.wq, xn_, qg_, n, xq_);
+        const bool projected = attn_project(B, n);
         head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-        attn_store(B, pos, n);
+        attn_store(B, pos, n, projected);
     }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
