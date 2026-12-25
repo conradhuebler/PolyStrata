@@ -641,6 +641,27 @@ void moe_sum_norm_add(const float* x, const float* wts, float* acc, const float*
     axpy(tmp, 1.0f, r, rows * n, true, stream);
 }
 
+void gate_sigmoid(const float* w, const float* x, float* g, int n, int rows, void* stream) {
+    with_local(stream, grid(1, rows, 1, n >= 128 ? sum_threads(n) : 32), 32, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const float* xr = x + size_t(c.by()) * n;
+        float acc = 0.0f;
+        for (int i = c.tx(); i < n; i += c.dx()) acc += w[i] * xr[i];
+        acc = block_sum(acc, part, it, c.dx());
+        if (c.tx() == 0) g[c.by()] = sigmoid(acc);
+    });
+}
+void moe_sum_gate_add_norm_q8(const float* x, const float* wts, float* acc, const float* gate, float* r, const float* w,
+                              float* y, void* yq, int n, int n_used, int rows, float eps, void* stream) {
+    kernels::xe2::NormChain c;
+    c.x = x, c.wts = wts, c.acc = acc, c.gate = gate, c.used = n_used, c.r = r, c.w2 = w, c.y = y, c.yq = yq, c.rows = rows, c.eps = eps;
+    if (kernels::xe2::norm_chain(strata::sycl_dev::q(stream).q, c, n)) return;
+    q(stream).parallel_for(sycl::range<2>(size_t(rows), size_t(n)), [=](sycl::id<2> id) { acc[id[0] * n + id[1]] *= gate[id[0]]; });
+    moe_sum(x, wts, acc, n, n_used, rows, stream);
+    if (y) kernels::native_add_rms_norm_q8_1(r, acc, w, y, yq, n, rows, eps, sum_threads(n), stream);
+    else axpy(acc, 1.0f, r, rows * n, true, stream);
+}
+
 // ---- sampling
 
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
@@ -1044,41 +1065,14 @@ void gdn_chunked_scan(const float* qkv, const float* decay, const float* share, 
     gdn_chunked(qkv, decay, share, s, out, n_head, k_heads, rows, stream);
 }
 
-void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
-              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              void* snap_v, size_t stride, unsigned snaps, int snap_fmt, uint32_t*) {
-    if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
-    if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("gdn_step: F32 snapshots only on SYCL");
-    float* snap = static_cast<float*>(snap_v);
-    const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
-    const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);
-    // the heads' q and k, normed in place: a work-group a token and key head
-    with_local(stream, grid(rows * k_heads, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
-        const Cu c{it};
-        const int hk = c.bx() % k_heads, j = c.tx();
-        float* x = qkv + size_t(c.bx() / k_heads) * row_n;
-        float* qp = x + size_t(hk) * dim + j;
-        float* kp = x + size_t(dim) * k_heads + size_t(hk) * dim + j;
-        const float qv = *qp, kv = *kp;
-        const float qs = block_sum(qv * qv, part, it, dim);
-        const float ks = block_sum(kv * kv, part, it, dim);
-        *qp = qv / sycl::sqrt(qs + norm_eps) * (1.0f / sycl::sqrt(float(dim)));
-        *kp = kv / sycl::sqrt(ks + norm_eps);
-    });
-    // a token's decay and its share of the error, a head's
-    q(stream).parallel_for(sycl::range<1>(size_t(gates)), [=](sycl::id<1> id) {
-        const int at = (int) id[0], h = at % n_head;
-        const float g = alpha[at] + dt[h];
-        alpha[at] = sycl::exp((g > 20.0f ? g : sycl::log(1.0f + sycl::exp(g))) * a[h]);
-        beta[at] = sigmoid(beta[at]);
-    });
+static void gdn_update(const float* qkv, const float* decay, const float* share, float* s, float* out, int dim, int n_head,
+                       int k_heads, int rows, void* stream, float* snap, size_t stride, unsigned snaps) {
     // the state's update, a sub-group a column; s[i + dim * j] is key dimension i of column j.  The column stays in
     // registers for the call (PER values a lane, value i = lane + 32 k), and a token's inputs are loaded while the
     // token before it is taken, so a token waits on no memory.  The sums are gdn's order: k = 0, 1, ... a lane.
+    const int columns = std::min(dim, 1024 / WARP);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
-    const float* decay = alpha;
-    const float* share = beta;
     auto update = [&](auto per_c) {
         constexpr int PER = decltype(per_c)::value;
         q(stream).parallel_for(grid(blocks, 1, 1, threads), [=](sycl::nd_item<3> it) STRATA_SG32 {
@@ -1151,6 +1145,37 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     case 7: update(std::integral_constant<int, 7>{}); break;
     default: update(std::integral_constant<int, 8>{}); break;
     }
+}
+
+void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+              void* snap_v, size_t stride, unsigned snaps, int snap_fmt, uint32_t*) {
+    if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
+    if (snap_v && snap_fmt != kSnapF32) throw std::invalid_argument("gdn_step: F32 snapshots only on SYCL");
+    float* snap = static_cast<float*>(snap_v);
+    const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
+    const int gates = rows * n_head;
+    // the heads' q and k, normed in place: a work-group a token and key head
+    with_local(stream, grid(rows * k_heads, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int hk = c.bx() % k_heads, j = c.tx();
+        float* x = qkv + size_t(c.bx() / k_heads) * row_n;
+        float* qp = x + size_t(hk) * dim + j;
+        float* kp = x + size_t(dim) * k_heads + size_t(hk) * dim + j;
+        const float qv = *qp, kv = *kp;
+        const float qs = block_sum(qv * qv, part, it, dim);
+        const float ks = block_sum(kv * kv, part, it, dim);
+        *qp = qv / sycl::sqrt(qs + norm_eps) * (1.0f / sycl::sqrt(float(dim)));
+        *kp = kv / sycl::sqrt(ks + norm_eps);
+    });
+    // a token's decay and its share of the error, a head's
+    q(stream).parallel_for(sycl::range<1>(size_t(gates)), [=](sycl::id<1> id) {
+        const int at = (int) id[0], h = at % n_head;
+        const float g = alpha[at] + dt[h];
+        alpha[at] = sycl::exp((g > 20.0f ? g : sycl::log(1.0f + sycl::exp(g))) * a[h]);
+        beta[at] = sigmoid(beta[at]);
+    });
+    gdn_update(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, stream, snap, stride, snaps);
     // the output's norm, its weights and the gate: a work-group a token and value head
     with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
         const Cu c{it};
@@ -1159,6 +1184,75 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
         const float os = block_sum(o * o, part, it, dim);
         const float gate = z[at];
         out[at] = o / sycl::sqrt(os / float(dim) + norm_eps) * o_norm[c.tx()] * (gate * sigmoid(gate));
+    });
+}
+
+// A few tokens' conv4_silu(), gdn_step() and native_quantize_q8_1() of its output in three launches, not six: the
+// convolution with the norms of q and k (a work-group a head of 128 channels) and, in the values' groups, the gates;
+// the state's update; the output's norm and gate with its rounding.  The same operations in the same order.
+void gdn_decode_q8(const float* x, float* past, const float* conv, float* qkv, float* alpha, float* beta, const float* dt,
+                   const float* a, float* s, const float* z, const float* o_norm, float* out, void* out_q8, int dim, int n_head,
+                   int k_heads, int rows, float norm_eps, void* stream, float* conv_snap, float* s_snap, size_t stride,
+                   unsigned snaps) {
+    if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_decode_q8: a head of 32 to 256 values, in 32s");
+    const int channels = (2 * k_heads + n_head) * dim;
+    static volatile int zero_ = 0;
+    const int zero = zero_;   // 0, which the compiler does not know: a value rounded where the launches stored it
+    const auto stored = [zero](float v) { return sycl::bit_cast<float>(sycl::bit_cast<int>(v) ^ zero); };
+    with_local(stream, grid(2 * k_heads + n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int g = c.bx(), ch = g * dim + c.tx();
+        const float* wc = conv + 4 * size_t(ch);
+        float* st = past + size_t(ch) * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int row = 0; row < rows; ++row) {
+            const float v = x[size_t(row) * channels + ch];
+            const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+            s0 = s1, s1 = s2, s2 = v;
+            float o = stored(y * sigmoid(y));
+            if (g < 2 * k_heads) {
+                const float ss = block_sum(o * o, part, it, dim);
+                if (g < k_heads) o = o / sycl::sqrt(stored(ss) + norm_eps) * (1.0f / sycl::sqrt(float(dim)));   // no quotient shared with k's
+                else o = o / sycl::sqrt(ss + norm_eps);
+            } else if (c.tx() == 0) {
+                const int h = g - 2 * k_heads, at = row * n_head + h;
+                const float e = alpha[at] + dt[h];
+                alpha[at] = sycl::exp((e > 20.0f ? e : sycl::log(1.0f + sycl::exp(e))) * a[h]);
+                beta[at] = sigmoid(beta[at]);
+            }
+            qkv[size_t(row) * channels + ch] = o;
+            if (conv_snap && row < 32 && (snaps >> row & 1u)) {
+                float* m = conv_snap + size_t(sycl::popcount(snaps & ((1u << row) - 1u))) * stride + size_t(ch) * 3;
+                m[0] = s0, m[1] = s1, m[2] = s2;
+            }
+        }
+        st[0] = s0, st[1] = s1, st[2] = s2;
+    });
+    gdn_update(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows, stream, s_snap, stride, snaps);
+    struct QB {
+        sycl::half2 ds;
+        int8_t qs[32];
+    };
+    QB* yq = static_cast<QB*>(out_q8);
+    with_local(stream, grid(rows * n_head, 1, 1, dim), 8, [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const size_t at = size_t(c.bx()) * dim + c.tx();
+        const float o = out[at];
+        const float os = block_sum(o * o, part, it, dim);
+        const float gate = z[at];
+        const float v = stored(o / sycl::sqrt(os / float(dim) + norm_eps) * o_norm[c.tx()] * (gate * sigmoid(gate)));
+        out[at] = v;
+        const float amax = warp_max(sycl::fabs(v)), sum = warp_sum(v);
+        constexpr float kHalfMax = 65504.0f;
+        const auto finite = [](float f) { return sycl::fabs(f) > kHalfMax ? sycl::copysign(kHalfMax, f) : f; };
+        const float d = finite(amax / 127.0f);
+        int8_t qv = 0;
+        if (amax != 0.0f) {
+            const float rr = sycl::round(v / d);
+            qv = (int8_t) (rr > 127.0f ? 127.0f : rr < -127.0f ? -127.0f : rr);
+        }
+        yq[at >> 5].qs[at & 31] = qv;
+        if ((at & 31) == 0) yq[at >> 5].ds = sycl::half2(sycl::half(finite(d)), sycl::half(finite(sum)));
     });
 }
 

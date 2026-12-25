@@ -454,7 +454,7 @@ void xe2_bits() {
         });
         run("ESIMD Q8_0, one matrix", total, [&](float* y) { native_mmvq(8, w.p, xq.p, y, 3072, total, 1, nullptr); });
     }
-    for (const auto& [in, out] : std::vector<std::pair<int, int>>{{512, 2560}, {1536, 4096}, {2560, 6144}, {2560, 508}, {3584, 2560}, {4096, 4096}, {6144, 2560}, {12288, 1028}}) {
+    for (const auto& [in, out] : std::vector<std::pair<int, int>>{{512, 2560}, {1536, 4096}, {2048, 512}, {2560, 6144}, {2560, 508}, {3584, 2560}, {4096, 4096}, {6144, 2560}, {12288, 1028}}) {
         Dv<B80> w(q80(rnd(size_t(in) * out, 0.02f)));
         Dv<float> x(rnd(in));
         Dv<uint8_t> xq(in / 32 * 36);

@@ -644,28 +644,30 @@ template <int N, int TH> struct F32Kernel {
 // has 128 of those, 8 threads a row.  Those files are built with the default floating-point model: the mean times an
 // approximate reciprocal of n, fused with eps, and an approximate reciprocal square root (inkling.cpp, rms_scale()); and
 // rms_rows() came out as x * scale * w, native_add_rms_norm_q8_1() as x * w * scale.
-struct NormKernel {
-    static constexpr int N = 2560, T = 8, L = 128, MAX_USED = 8;
+template <int N, int TH> struct NormKernel {   // TH: rms_norm()'s threads, sum_threads(N)
+    static constexpr int T = 8, L = TH / T, PARTS = (N + TH - 1) / TH, SG = L / 32;
     NormChain c;
     int zero;   // 0, which the compiler does not know
-    using Held = simd<float, 3 * L>;   // values L t + 1024 k ..; the third part only of the first four threads
-    template <class F> static XE_AI void parts(bool third, F&& f) {
-        f(std::integral_constant<int, 0>{}), f(std::integral_constant<int, 1>{});
-        if (third) f(std::integral_constant<int, 2>{});
+    using Held = simd<float, PARTS * L>;   // values L t + TH k ..; of 2560 the last part only of the first four threads
+    template <class F> static XE_AI void parts(bool last, F&& f) {
+        unroll<PARTS - 1>(f);
+        if (N % TH == 0 || last) f(std::integral_constant<int, PARTS - 1>{});
     }
     static XE_AI simd<float, L> load(const float* p) { return es::block_load<float, L>(p, es::properties{es::alignment<4>}); }
     static XE_AI simd<float, L> fmaL(simd<float, L> a, simd<float, L> b, simd<float, L> d) { return sycl::ext::intel::experimental::esimd::fma(a, b, d); }
     XE_AI float scale(Held& v, int t, bool third) const {
-        simd<float, L> s = v.select<L, 1>(0) * v.select<L, 1>(0);
-        s = fmaL(v.select<L, 1>(L), v.select<L, 1>(L), s);
-        if (third) s = fmaL(v.select<L, 1>(2 * L), v.select<L, 1>(2 * L), s);
-        simd<float, 4> w;
-        unroll<4>([&](auto g) XE_AI { w[int(g)] = tree_sum(s.select<16, 1>(32 * g), s.select<16, 1>(32 * g + 16)); });
-        es::slm_block_store<float, 4>(16 * t, w);
+        simd<float, L> s = v.template select<L, 1>(0) * v.template select<L, 1>(0);
+        parts(third, [&](auto k) XE_AI {
+            constexpr int h = L * decltype(k)::value;
+            if constexpr (h > 0) s = fmaL(v.template select<L, 1>(h), v.template select<L, 1>(h), s);
+        });
+        simd<float, SG> w;
+        unroll<SG>([&](auto g) XE_AI { w[int(g)] = tree_sum(s.template select<16, 1>(32 * g), s.template select<16, 1>(32 * g + 16)); });
+        es::slm_block_store<float, SG>(4 * SG * t, w);
         es::barrier();
-        simd<float, 32> all = es::slm_block_load<float, 32>(0);
+        simd<float, T * SG> all = es::slm_block_load<float, T * SG>(0);
         float sum = 0.0f;
-        unroll<32>([&](auto g) XE_AI { sum += float(all[int(g)]); });
+        unroll<T * SG>([&](auto g) XE_AI { sum += float(all[int(g)]); });
         es::barrier();
         simd<float, 1> m = sycl::ext::intel::experimental::esimd::fma(simd<float, 1>(sum), simd<float, 1>(es::inv(simd<float, 1>(float(N)))), simd<float, 1>(c.eps));
         return simd<float, 1>(es::rsqrt(m))[0];
@@ -674,53 +676,72 @@ struct NormKernel {
         es::slm_init<128>();
         const int row = int(it.get_group(0)), t = int(it.get_local_id(0));
         const size_t at = size_t(row) * N + L * t;
-        const bool third = t < 4;
+        const bool third = L * t < N % TH;
         Held v = 0.0f;
         parts(third, [&](auto k) XE_AI {
-            constexpr int o = 1024 * decltype(k)::value, h = L * decltype(k)::value;
+            constexpr int o = TH * decltype(k)::value, h = L * decltype(k)::value;
             if (c.wts) {
                 simd<float, L> s = 0.0f;
-                for (int e = 0; e < c.used; ++e) {
-                    const float we = simd<float, 1>(es::block_load<float, 1>(c.wts + row * c.used + e))[0];
-                    s = fmaL(simd<float, L>(we), load(c.x + size_t(row * c.used + e) * N + L * t + o), s);
+                int e = 0;
+                const auto some = [&](auto many) XE_AI {   // so many experts' values are on their way at once
+                    constexpr int M = decltype(many)::value;
+                    simd<float, L> xe[M];
+                    unroll<M>([&](auto i) XE_AI { xe[i] = load(c.x + size_t(row * c.used + e + i) * N + L * t + o); });
+                    simd<float, M> we = es::block_load<float, M>(c.wts + row * c.used + e, es::properties{es::alignment<4>});
+                    unroll<M>([&](auto i) XE_AI { const float f = we[int(i)]; s = fmaL(simd<float, L>(f), xe[i], s); });
+                    e += M;
+                };
+                while (e + 4 <= c.used) some(std::integral_constant<int, 4>{});
+                while (e + 2 <= c.used) some(std::integral_constant<int, 2>{});
+                while (e < c.used) some(std::integral_constant<int, 1>{});
+                simd<float, L> to = load(c.acc + at + o);
+                if (c.gate) {
+                    const float ga = simd<float, 1>(es::block_load<float, 1>(c.gate + row))[0];
+                    to *= ga;
+                    to.template bit_cast_view<int>() ^= zero;   // rounded here, as below
                 }
-                v.select<L, 1>(h) = load(c.acc + at + o) + s;
+                to += s;
+                if (!c.w1) {
+                    to = load(c.r + at + o) + to;
+                    es::block_store<float, L>(c.r + at + o, to, es::properties{es::alignment<4>});
+                }
+                v.template select<L, 1>(h) = to;
             } else if (c.w1) {
-                v.select<L, 1>(h) = load(c.x + at + o);
+                v.template select<L, 1>(h) = load(c.x + at + o);
             } else {
-                v.select<L, 1>(h) = load(c.r + at + o);
+                v.template select<L, 1>(h) = load(c.r + at + o);
                 if (c.x) {
-                    v.select<L, 1>(h) += load(c.x + at + o);
-                    es::block_store<float, L>(c.r + at + o, simd<float, L>(v.select<L, 1>(h)), es::properties{es::alignment<4>});
+                    v.template select<L, 1>(h) += load(c.x + at + o);
+                    es::block_store<float, L>(c.r + at + o, simd<float, L>(v.template select<L, 1>(h)), es::properties{es::alignment<4>});
                 }
             }
         });
         if (c.w1) {
             const float s = scale(v, t, third);
             parts(third, [&](auto k) XE_AI {
-                constexpr int o = 1024 * decltype(k)::value, h = L * decltype(k)::value;
-                simd<float, L> w = load(c.w1 + L * t + o), a = v.select<L, 1>(h);
+                constexpr int o = TH * decltype(k)::value, h = L * decltype(k)::value;
+                simd<float, L> w = load(c.w1 + L * t + o), a = v.template select<L, 1>(h);
                 simd<float, L> b = a * s * w;
-                b.bit_cast_view<int>() ^= zero;   // rounded here: the compiler would fuse the product with the sum
+                b.template bit_cast_view<int>() ^= zero;   // rounded here: the compiler would fuse the product with the sum
                 b += load(c.r + at + o);
-                v.select<L, 1>(h) = b;
+                v.template select<L, 1>(h) = b;
                 es::block_store<float, L>(c.r + at + o, b, es::properties{es::alignment<4>});
             });
         }
         if (!c.y) return;
         const float s = scale(v, t, third);
         parts(third, [&](auto k) XE_AI {
-            constexpr int o = 1024 * decltype(k)::value, h = L * decltype(k)::value;
-            simd<float, L> w = load(c.w2 + L * t + o), a = v.select<L, 1>(h);
+            constexpr int o = TH * decltype(k)::value, h = L * decltype(k)::value;
+            simd<float, L> w = load(c.w2 + L * t + o), a = v.template select<L, 1>(h);
             simd<float, L> b = a * w * s;
             es::block_store<float, L>(c.y + at + o, b, es::properties{es::alignment<4>});
-            simd<int, 36> out;
-            unroll<4>([&](auto g) XE_AI {
+            simd<int, 9 * SG> out;
+            unroll<SG>([&](auto g) XE_AI {
                 constexpr int i = decltype(g)::value;
-                simd<float, 32> x = b.select<32, 1>(32 * i);
+                simd<float, 32> x = b.template select<32, 1>(32 * i);
                 const auto finite = [](float f) XE_AI { return f > 65504.0f ? 65504.0f : f < -65504.0f ? -65504.0f : f; };
                 const float top = es::hmax<float>(simd<float, 32>(es::abs(x)));
-                const float d = finite(top * (1.0f / 127.0f)), sum = finite(tree_sum(x.select<16, 1>(0), x.select<16, 1>(16)));
+                const float d = finite(top * (1.0f / 127.0f)), sum = finite(tree_sum(x.template select<16, 1>(0), x.template select<16, 1>(16)));
                 simd<int, 32> q = 0;
                 if (top != 0.0f) {   // to the nearest, halves away from zero
                     // times the card's approximate reciprocal, as the default model divides.  A quotient next to a half
@@ -733,13 +754,13 @@ struct NormKernel {
                 }
                 simd<sycl::half, 2> ds;
                 ds[0] = sycl::half(d), ds[1] = sycl::half(sum);
-                out.select<1, 1>(9 * i) = ds.bit_cast_view<int>();
+                out.template select<1, 1>(9 * i) = ds.template bit_cast_view<int>();
                 simd<int8_t, 32> qb = q;
-                out.select<8, 1>(9 * i + 1) = qb.bit_cast_view<int>();
+                out.template select<8, 1>(9 * i + 1) = qb.template bit_cast_view<int>();
             });
             int* to = reinterpret_cast<int*>(static_cast<uint8_t*>(c.yq) + (at + o) / 32 * 36);
-            es::block_store<int, 32>(to, simd<int, 32>(out.select<32, 1>(0)), es::properties{es::alignment<4>});
-            es::block_store<int, 4>(to + 32, simd<int, 4>(out.select<4, 1>(32)), es::properties{es::alignment<4>});
+            es::block_store<int, 8 * SG>(to, simd<int, 8 * SG>(out.template select<8 * SG, 1>(0)), es::properties{es::alignment<4>});
+            es::block_store<int, SG>(to + 8 * SG, simd<int, SG>(out.template select<SG, 1>(8 * SG)), es::properties{es::alignment<4>});
         });
     }
 };
@@ -761,10 +782,12 @@ bool& on() {
 bool norm_chain(sycl::queue& q, const NormChain& c, int n) {
     static volatile int zero_ = 0;
     const int zero = zero_;
-    if (n != NormKernel::N || c.rows < 1 || (c.y && !c.yq) || !card_ok(q)) return false;
-    for (const void* p : {(const void*) c.x, (const void*) c.wts, (const void*) c.acc, (const void*) c.w1, (const void*) c.r, (const void*) c.w2, (const void*) c.y, (const void*) c.yq})
+    if ((n != 2560 && n != 2048) || c.rows < 1 || (c.y && !c.yq) || !card_ok(q)) return false;
+    for (const void* p : {(const void*) c.x, (const void*) c.wts, (const void*) c.acc, (const void*) c.gate, (const void*) c.w1, (const void*) c.r, (const void*) c.w2, (const void*) c.y, (const void*) c.yq})
         if (!aligned(p, 4)) return false;
-    q.parallel_for(sycl::nd_range<1>(size_t(c.rows) * NormKernel::T, NormKernel::T), [k = NormKernel{c, zero}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    const sycl::nd_range<1> nd(size_t(c.rows) * 8, 8);
+    if (n == 2560) q.parallel_for(nd, [k = NormKernel<2560, 1024>{c, zero}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    else q.parallel_for(nd, [k = NormKernel<2048, 512>{c, zero}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
     return true;
 }
 
@@ -795,7 +818,7 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
     // 33.5 us (mmvq.cpp's kernel 36.9); 6144 x 2560 33.3, 34.6, 37.7 (48.5); 12288 x 4096 99.7, 101.9, 103.8 (113.3)
 #define Q8_CASE(n, pb, rows) case n: q8_launch<n / 32, pb, rows>(q, a, n_out); return true;
     switch (n_in) {
-        Q8_CASE(512, 16, 2) Q8_CASE(1536, 48, 2) Q8_CASE(2560, 80, 2) Q8_CASE(3072, 96, 2) Q8_CASE(3584, 112, 2)
+        Q8_CASE(512, 16, 2) Q8_CASE(1536, 48, 2) Q8_CASE(2048, 64, 2) Q8_CASE(2560, 80, 2) Q8_CASE(3072, 96, 2) Q8_CASE(3584, 112, 2)
         Q8_CASE(4096, 64, 1) Q8_CASE(6144, 96, 1) Q8_CASE(12288, 96, 1)
         default: return false;
     }
@@ -819,7 +842,7 @@ bool q8_cols(sycl::queue& q, const void* w, const void* x, float* y, int n_in, i
     using std::integral_constant;
 #define Q8_CASE(n, pb) case n: go(integral_constant<int, n / 32>{}, integral_constant<int, pb>{}); return true;
     switch (n_in) {
-        Q8_CASE(512, 16) Q8_CASE(1536, 16) Q8_CASE(2560, 16) Q8_CASE(3072, 32) Q8_CASE(3584, 16) Q8_CASE(4096, 32)
+        Q8_CASE(512, 16) Q8_CASE(1536, 16) Q8_CASE(2048, 32) Q8_CASE(2560, 16) Q8_CASE(3072, 32) Q8_CASE(3584, 16) Q8_CASE(4096, 32)
         Q8_CASE(6144, 32) Q8_CASE(12288, 32)
         default: return false;
     }

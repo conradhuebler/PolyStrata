@@ -73,7 +73,7 @@ void gdn_step_seqs_map(GdnHeadMap map, float* qkv, float* alpha, float* beta, co
 void Qwen35::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     n_gdn_ = n_attn_ = 0;
-    pending_ffn_add_ = false;
+    pending_ffn_add_ = pending_moe_ = false;
 }
 
 Qwen35::~Qwen35() {
@@ -160,6 +160,13 @@ void Qwen35::load_geometry() {
     }
     theta_scale_ = std::pow(shape_f("rope.freq_base"), -2.f / (float) n_rot_);
 
+#if defined(STRATA_GPU_SYCL)
+    fused_ = !opt_.dump && [] {   // STRATA_SYCL_QWEN35_FUSED=0: a decoded token's small kernels are launches of their own
+        const char* v = std::getenv("STRATA_SYCL_QWEN35_FUSED");
+        return !(v && v[0] == '0');
+    }();
+    swiglu_q8_ = fused_;
+#endif
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
@@ -949,6 +956,16 @@ void Qwen35::gdn(Block& B, int n) {
                          snap ? snap + (B.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
         }
     } else {
+#if defined(STRATA_GPU_SYCL)
+        if (fused_ && recording_ && gdn_map_ == GdnHeadMap::modulo && n < kStageRows && d_inner_ % 32 == 0 && B.wo.type != kTypeF32 &&
+            B.wo.type != kTypeBF16 && kernels::native_mmvq_supported((int) B.wo.type)) {
+            gdn_decode_q8(proj_, B.past, fp(B.conv), qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, q8_,
+                          s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ ? snap_at_ + (B.past - state_) : nullptr,
+                          snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+            lin(B.wo, gated_, ao_, n, q8_);
+            return;
+        }
+#endif
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #if defined(STRATA_GPU_METAL)
@@ -1470,13 +1487,13 @@ int Qwen35::head_key(int il, int n) const {
 void Qwen35::on_eval_abort() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
-    pending_ffn_add_ = false;
+    pending_ffn_add_ = pending_moe_ = false;
 }
 
 void Qwen35::on_reset() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
     prefetched_il_ = -1;
-    pending_ffn_add_ = false;
+    pending_ffn_add_ = pending_moe_ = false;
     if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 
@@ -1513,12 +1530,12 @@ bool Qwen35::can_record(int n) const {
 }
 
 void Qwen35::on_before_capture() {
-    pending_ffn_add_ = false;
+    pending_ffn_add_ = pending_moe_ = false;
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
 }
 
 void Qwen35::on_end_capture() {
-    pending_ffn_add_ = false;
+    pending_ffn_add_ = pending_moe_ = false;
     for (auto& p : basinkvs_) if (p) p->join_bg_in_capture(st_);
 }
 
@@ -2045,6 +2062,10 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
 void Qwen35::layer_head(Layer& L, int il, int n) {
     if (il == lo_) pending_ffn_add_ = false;
     const bool add_fo = std::exchange(pending_ffn_add_, false);
+#if defined(STRATA_GPU_SYCL)
+    if (il == lo_) pending_moe_ = false;
+    const bool add_moe = std::exchange(pending_moe_, false);
+#endif
     Block& B = blocks_[(size_t) il];
     const int threads = sum_threads(n_embd_);
     hip_xn_f16_rows_ = 0;
@@ -2054,6 +2075,11 @@ void Qwen35::layer_head(Layer& L, int il, int n) {
     if (skip_attn_q8) {
         if (add_fo) axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
         rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    } else
+#endif
+#if defined(STRATA_GPU_SYCL)
+    if (add_moe) {   // the layer before's experts and shared expert, still to be summed
+        moe_sum_gate_add_norm_q8(d_, d_wts_, fo_, sg_, r_, fp(L.attn_norm), xn_, xq_, n_embd_, n_used_, n, rms_eps_, st_);
     } else
 #endif
     {
@@ -2093,6 +2119,14 @@ void Qwen35::layer_tail(Layer&, int il, int n) {
     const bool can_defer =
         whole_rec_ && !layer_major_active && !whole_chunk_end_ && !opt_.dump &&
         !rows_of_ && !in_step_ && n < kStageRows && xq_ != nullptr && il + 1 < hi_;
+#if defined(STRATA_GPU_SYCL)
+    if (moe_left_) {   // moe_sum_later(): the experts' sum and the shared expert's gate are still to come
+        moe_left_ = false;
+        if (can_defer) pending_moe_ = true;
+        else moe_sum_gate_add_norm_q8(d_, d_wts_, fo_, sg_, r_, nullptr, nullptr, nullptr, n_embd_, n_used_, n, rms_eps_, st_);
+        return;
+    }
+#endif
     if (can_defer) {
         pending_ffn_add_ = true;
         return;
@@ -2253,8 +2287,23 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
         }
     }
 #else
-    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-    lin(L.sh_down, h_, fo_, n);
+#if defined(STRATA_GPU_SYCL)
+    if (fused_ && n < kStageRows && n_ff_shexp_ % 32 == 0 && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
+        kernels::native_mmvq_supported((int) L.sh_down.type)) {
+        swiglu_clamp_q8(g_, u_, q8_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+        lin(L.sh_down, h_, fo_, n, q8_);
+    } else
+#endif
+    {
+        swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+        lin(L.sh_down, h_, fo_, n);
+    }
+#endif
+#if defined(STRATA_GPU_SYCL)
+    if (moe_sum_later(n)) {   // layer_tail()'s sum takes the gate
+        gate_sigmoid(fp(blocks_[(size_t) il].sh_gate_inp), xn_, sg_, n_embd_, n, st_);
+        return;
+    }
 #endif
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);

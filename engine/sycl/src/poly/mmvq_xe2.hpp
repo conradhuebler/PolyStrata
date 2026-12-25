@@ -9,7 +9,7 @@ namespace strata::kernels::xe2 {
 /// STRATA_SYCL_XE2_MMVQ=0 turns these kernels off; a test may switch them.
 bool& on();
 
-/// y[i] = W[i] x[i] for up to 8 Q8_0 matrices in one launch, of 512, 1536, 2560, 3072, 3584, 4096, 6144 or 12288
+/// y[i] = W[i] x[i] for up to 8 Q8_0 matrices in one launch, of 512, 1536, 2048, 2560, 3072, 3584, 4096, 6144 or 12288
 /// inputs.  False: not these shapes or this card.
 bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, const int* n_out, int count,
              int n_in);
@@ -39,14 +39,15 @@ bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
 /// k_product()'s.
 bool k_cols(sycl::queue& q, int ty, const void* w, const void* x, float* y, int n_in, int n_out, int cols);
 
-/// RMS norms of rows of 2560 values (Kolibri 1), a launch for a chain of them; null pointers leave a step out:
-/// v = x, or with experts acc + sum of wts[k] x[k] over `used` rows; with w1, v = r + norm(v) w1, stored to r; else with
-/// `r` alone v = r (+ x, stored to r); then with y, y = norm(v) w2 and its Q8_1 blocks.  The bits of rms_norm(),
+/// RMS norms of rows of 2560 (Kolibri 1) or 2048 values (Ornith), a launch for a chain of them; null pointers leave a step out:
+/// v = x, or with experts acc + sum of wts[k] x[k] over `used` rows; with w1, v = r + norm(v) w1, stored to r; experts
+/// without w1: v = r + acc gate + sum, stored to r (gate: a factor a row, or null); else with `r` alone v = r (+ x, stored to r); then with y, y = norm(v) w2 and its Q8_1 blocks.  The bits of rms_norm(),
 /// moe_sum(), axpy() and native_add_rms_norm_q8_1(), but for one Q8_1 code in some 70 million, a step beside.
 struct NormChain {
     const float* x = nullptr;
     const float* wts = nullptr;
     const float* acc = nullptr;
+    const float* gate = nullptr;
     int used = 0;
     const float* w1 = nullptr;
     float* r = nullptr;

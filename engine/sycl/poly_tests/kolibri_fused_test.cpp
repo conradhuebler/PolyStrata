@@ -56,6 +56,11 @@ int main() {
         const double t1 = time(one), t2 = time(many);
         put();   // else a residual that grew in the timing would hide a sum's last bits
         ++checks, bad += diff != 0;
+        for (size_t i = 0; diff && i < outs.size(); ++i) {
+            size_t d = 0;
+            for (size_t k = 0; k < outs[i].bytes; ++k) d += a[i][k] != b[i][k];
+            if (d) std::printf("  output %zu: %zu bytes\n", i, d);
+        }
         std::printf("%-44s %6zu bytes differ  %5.1f us, one by one %5.1f  %s\n", what, diff, t1, t2, diff ? "FAIL" : "ok");
     };
     const int n = 2560, ff = 512, heads = 48, kv = 4, dim = 128, used = 6;
@@ -115,6 +120,39 @@ int main() {
         const bool ok = diff <= 3 && step;
         ++checks, bad += !ok;
         std::printf("%-44s %6zu bytes differ  %s\n", "norm, rounding, 3000 rows", diff, ok ? "ok" : "FAIL");
+    }
+    // Ornith: 2048 values, the shared expert's gate; the delta net (16 key and 32 value heads of 128)
+    for (int rows : {1, 3}) {
+        const int m = 2048, H = 32, K = 16, C = (2 * K + H) * dim, D = H * dim;
+        const std::string t = ", " + std::to_string(rows) + (rows > 1 ? " tokens" : " token");
+        const auto plain = [&](auto&& f) { return [&, f] { xe2::on() = false, f(), xe2::on() = true; }; };
+        float *gate = buf(3, 1.0f), *a0 = buf(size_t(rows) * m, 1.0f), *e8 = buf(size_t(rows) * 8 * m, 0.5f), *w8 = buf(size_t(rows) * 8, 0.2f), *r2 = buf(size_t(rows) * m, 3.0f);
+        both(("Ornith's gate" + t).c_str(), {{gate, size_t(rows) * 4}}, [&] { gate_sigmoid(w1, x, gate, m, rows, nullptr); },
+             [&] { gemv_f32(w1, x, gate, m, 1, 1, rows, nullptr); float* one = tmp; q.fill(one, 1.0f, rows); mul_sigmoid(one, gate, 1, rows, 1, true, nullptr); q.memcpy(gate, one, size_t(rows) * 4); });
+        const std::vector<Out> all = {{r2, size_t(rows) * m * 4}, {y, size_t(rows) * m * 4}, {xq, size_t(rows) * m / 32 * 36}};
+        const auto f = [&] { q.memcpy(tmp, a0, size_t(rows) * m * 4); moe_sum_gate_add_norm_q8(e8, w8, tmp, gate, r2, w2, y, xq, m, 8, rows, eps, nullptr); };
+        const auto g1 = [&] { q.memcpy(tmp, a0, size_t(rows) * m * 4); moe_sum_gate_add_norm_q8(e8, w8, tmp, gate, r2, nullptr, nullptr, nullptr, m, 8, rows, eps, nullptr); };
+        both(("gate, experts, sum, norm, rounding" + t).c_str(), all, f, plain(f));
+        both(("gate, experts, sum" + t).c_str(), {{r2, size_t(rows) * m * 4}}, g1, plain(g1));
+        for (float* add : {x, (float*) nullptr}) {
+            const auto h = [&, add] { native_add_rms_norm_q8_1(r2, add, w2, y, xq, m, rows, eps, sum_threads(m), nullptr); };
+            both(("2048 values: " + std::string(add ? "sum, norm, rounding" : "norm, rounding") + t).c_str(), all, h, plain(h));
+        }
+        float *px = buf(size_t(rows) * C, 1.0f), *past = buf(size_t(C) * 3, 1.0f), *cw = buf(size_t(C) * 4, 0.5f), *qkv = buf(size_t(rows) * C, 1.0f);
+        float *al = buf(size_t(rows) * H, 1.0f), *be = buf(size_t(rows) * H, 1.0f), *al0 = buf(size_t(rows) * H, 1.0f), *be0 = buf(size_t(rows) * H, 1.0f), *dt = buf(H, 1.0f), *av = buf(H, 1.0f);
+        q.parallel_for(sycl::range<1>(H), [=](sycl::id<1> i) { av[i] = -sycl::fabs(av[i]); }).wait();
+        const size_t ss = size_t(H) * dim * dim, stride = ss + size_t(C) * 3;
+        float *st = buf(ss, 0.1f), *z = buf(size_t(rows) * D, 1.0f), *on = buf(dim, 1.0f), *go = buf(size_t(rows) * D, 1.0f), *snap = buf(stride * 2, 1.0f);
+        const unsigned bits = rows > 1 ? 3u : 0u;
+        float* sn = bits ? snap : nullptr;
+        const auto fresh = [&] { q.memcpy(al, al0, size_t(rows) * H * 4), q.memcpy(be, be0, size_t(rows) * H * 4); };
+        both(("the delta net" + t).c_str(), {{past, size_t(C) * 12}, {st, ss * 4}, {go, size_t(rows) * D * 4}, {xq, size_t(rows) * D / 32 * 36}, {qkv, size_t(rows) * C * 4}, {snap, stride * 8}},
+             [&] { fresh(); gdn_decode_q8(px, past, cw, qkv, al, be, dt, av, st, z, on, go, xq, dim, H, K, rows, eps, nullptr, sn ? sn + ss : nullptr, sn, stride, bits); },
+             [&] {
+                 fresh(), conv4_silu(px, past, cw, qkv, C, rows, nullptr, sn ? sn + ss : nullptr, stride, bits);
+                 gdn_step(qkv, al, be, dt, av, st, z, on, go, dim, H, K, rows, eps, nullptr, sn, stride, bits);
+                 native_quantize_q8_1(go, xq, D, rows, nullptr);
+             });
     }
     float* many = buf(size_t(4) * n, 1.0f);
     for (int in : {n, 2048})   // Ornith's router has 2048 inputs and 256 outputs
