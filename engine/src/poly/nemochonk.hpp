@@ -184,6 +184,30 @@ private:
     size_t gqa_desc_chunk_bytes_ = 0, gqa_desc_bytes_ = 0, gqa_max_chunks_ = 0;
     float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr;   // pinned prompt input/output staging
     float* h_prompt_log_ = nullptr;   ///< pinned: a prompt batch's router logits, read before its mixer ran (SYCL)
+    /// What the routed experts' launches of a call write, on the card that holds the layer's experts.
+    struct ExpertCard {
+        void* st = nullptr;
+        float *latent_in = nullptr, *latent_out = nullptr;                       ///< a batch's rows
+        void* xq_lat = nullptr;                                                  ///< one token's latent input, rounded
+        float *dec_hid = nullptr, *dec_out = nullptr;                            ///< one token's experts
+        void* dec_hid_q8 = nullptr;
+        void *bat_xq_lat = nullptr, *bat_hid_q8 = nullptr;                       ///< a few rows' (up to 63)
+        float *bat_hid = nullptr, *bat_out = nullptr;
+        void *gqa_xq_in = nullptr, *gqa_xq_hid = nullptr;                        ///< a prompt batch's
+        float *gqa_hid = nullptr, *gqa_delta = nullptr;
+        uint8_t* gqa_desc = nullptr;
+    };
+    ExpertCard home_experts() const;
+    void cross_experts();
+    void cross_scratch(int card);
+    void cross_back(size_t n);
+    /// Two cards, SYCL: a layer's experts lie on the other card, which runs them while this one runs the mixer.
+    ExpertCard cross_;
+    int cross_card_ = -1;
+    size_t cross_bytes_ = 0;
+    std::vector<uint8_t> crossed_;     ///< per layer: slot points to the other card
+    std::vector<void*> cross_mem_;     ///< cross_'s memory, on cross_card_
+    float* h_cross_out_ = nullptr;     ///< pinned: one token's experts from the other card
     int pre_routed_ = 0;              ///< the rows whose router and latent input layer_head() has launched already
     std::vector<CpuExpert> prompt_ce_;
     std::vector<int> g_counts_, g_off_, g_cursor_, g_tok_count_, g_tok_cursor_, g_ch_exp_, g_ch_cnt_;
