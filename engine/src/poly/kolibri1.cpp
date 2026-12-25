@@ -16,7 +16,7 @@
 namespace strata::poly {
 namespace {
 
-constexpr size_t kScoreFloats = size_t(16) << 20;  // the attention's scores of the tokens it takes at a time
+constexpr size_t kScoreFloats = size_t(40) << 20;  // the attention's scores of the tokens it takes at a time
 // A q8 prompt batch's product reads a block of keys at a time; before each block its K and V rows are dequantized
 // into an fp16 workspace of this many rows.  Bounded, so it does not grow with the context: the natural block is
 // about 16/3 * head_dim rows, well under this, so real prompts take the same products the fp16 path takes.
