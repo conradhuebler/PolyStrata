@@ -65994,7 +65994,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2780,
+     "line": 2781,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67410,7 +67410,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2817,
+     "line": 2819,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67550,7 +67550,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2857,
+     "line": 2859,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68416,11 +68416,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "af28b0f793",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "af28b0f793",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "0: a prompt batch's attention in a sliding window takes the ESIMD kernel of a few tokens instead of the XMX one",
