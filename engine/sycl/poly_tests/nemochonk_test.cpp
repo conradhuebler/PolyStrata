@@ -485,6 +485,13 @@ void xe2_bits() {
         Dv<float> x(rnd(size_t(n) * k.in));
         native_quantize_q8_1(x.p, xq.p, k.in, n, nullptr);
         run(("ESIMD type " + std::to_string(k.ty) + ", " + std::to_string(k.in) + " inputs").c_str(), k.out, [&](float* y) { native_mmvq(k.ty, w.p, xq.p, y, k.in, k.out, 1, nullptr); });
+        if (k.ty != 13) for (int c : {2, 3, 4}) {   // a window's columns: each the bits of its own product
+            Dv<float> a(size_t(k.out) * c), b(size_t(k.out) * c);
+            native_mmvq(k.ty, w.p, xq.p, a.p, k.in, k.out, c, nullptr);
+            for (int j = 0; j < c; ++j) native_mmvq(k.ty, w.p, xq.p + size_t(k.in) / 32 * 36 * j, b.p + size_t(k.out) * j, k.in, k.out, 1, nullptr);
+            const auto ha = a.host(), hb = b.host();
+            same(("  the same, " + std::to_string(c) + " columns").c_str(), std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0);
+        }
         std::vector<const void*> tab;
         for (int m = 0; m < n; ++m) tab.push_back(w.p + step * m);
         Dv<const void*> dt(tab);

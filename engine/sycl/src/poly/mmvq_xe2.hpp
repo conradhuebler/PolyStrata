@@ -35,6 +35,10 @@ struct KProduct {
 };
 bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
 
+/// Y = W X for one Q2_K, Q3_K or Q6_K matrix and 2 to 4 columns, back to back in x and y: a column's bits are
+/// k_product()'s.
+bool k_cols(sycl::queue& q, int ty, const void* w, const void* x, float* y, int n_in, int n_out, int cols);
+
 /// RMS norms of rows of 2560 values (Kolibri 1), a launch for a chain of them; null pointers leave a step out:
 /// v = x, or with experts acc + sum of wts[k] x[k] over `used` rows; with w1, v = r + norm(v) w1, stored to r; else with
 /// `r` alone v = r (+ x, stored to r); then with y, y = norm(v) w2 and its Q8_1 blocks.  The bits of rms_norm(),
