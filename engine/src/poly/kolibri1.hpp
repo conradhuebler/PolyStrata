@@ -97,6 +97,15 @@ private:
     int n_swa_ = 0;           ///< window layers this card runs
     SwaRingWatermark swa_wm_; ///< per-sequence earliest intact row in SWA rings
     int chunk_ = 1;           ///< tokens the attention takes at a time
+    /// All the floats score_ holds, attend()'s part_floats: SYCL's kernels need a little more than its contract's room when
+    /// chunk_ is small (a context of 262,144 tokens).  Only SYCL is told.
+    size_t score_room() const {
+#if defined(STRATA_GPU_SYCL)
+        return (size_t) chunk_ * n_head_ * opt_.max_context;
+#else
+        return 0;
+#endif
+    }
 
     // device scratch
     float *qraw_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,

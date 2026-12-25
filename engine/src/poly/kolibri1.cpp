@@ -525,7 +525,7 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
     } else {
         attend(q_, is_q8 ? nullptr : B.keys, is_q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
                n_kv_, scale, st_, window, ring, false, at,
-               !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n), /*score_floats*/ 0, kq, vq);
+               !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n), /*score_floats*/ 0, kq, vq, nullptr, score_room());
     }
     lin(B.wo, att_, ao_, n);
 }
@@ -578,7 +578,7 @@ void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
                         false, ai, sized);
         else
             attend(q_ + i * hq, kc, vc, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
-                   window, ring, false, ai, sized, 0, kq, vq);
+                   window, ring, false, ai, sized, 0, kq, vq, nullptr, score_room());
     }
     lin(B.wo, att_, ao_, n);
 }
