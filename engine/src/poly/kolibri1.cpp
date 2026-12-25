@@ -477,9 +477,7 @@ void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_
 #if defined(STRATA_GPU_SYCL)
     if (fused_ && at && !q8() && !xq_is_half && n < kStageRows) {
         SameX same(*this);
-        lin(B.wq, xn_, qraw_, n, xq_in);
-        lin(B.wk, xn_, kraw_, n, xq_in);
-        lin(B.wv, xn_, v_, n, xq_in);
+        lin_same_x({{&B.wq, qraw_}, {&B.wk, kraw_}, {&B.wv, v_}}, xn_, n, xq_in);
         attn_norm_store(qraw_, fp(B.q_norm), q_, kraw_, fp(B.k_norm), B.keys, v_, B.vals, head_dim_, n_head_, n_kv_, B.n_rot,
                         theta_scale_, n, rms_eps_, at, B.swa ? ring_ : 0, st_);
         stored = true;

@@ -18879,6 +18879,30 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
 
+#if defined(STRATA_GPU_SYCL)
+void Engine::lin_same_x(std::initializer_list<LinOut> outs, const float* x, int n, const void* xq) {
+    static const bool on = [] {   // STRATA_SYCL_LIN_SAME_X=0: a launch a matrix
+        const char* v = std::getenv("STRATA_SYCL_LIN_SAME_X");
+        return !(v && v[0] == '0');
+    }();
+    unsigned done = 0;
+    for (const LinOut* a = outs.begin(); on && n == 1 && xq && a != outs.end(); ++a) {
+        const void* w[8];
+        float* y[8];
+        int out[8], m = 0;
+        unsigned which = 0;
+        for (const LinOut* b = a; b != outs.end() && m < 8; ++b) {
+            const unsigned bit = 1u << (b - outs.begin());
+            if ((done & bit) || b->w->type != a->w->type || b->w->n_in != a->w->n_in || b->w->scale != 1.0f) continue;
+            w[m] = b->w->p, y[m] = b->y, out[m++] = (int) b->w->n_out, which |= bit;
+        }
+        if (m > 1 && kernels::native_mmvq_same_x((int) a->w->type, w, xq, y, out, m, (int) a->w->n_in, st_)) done |= which;
+    }
+    for (const LinOut* a = outs.begin(); a != outs.end(); ++a)
+        if (!(done >> (a - outs.begin()) & 1u)) lin(*a->w, x, a->y, n, xq);
+}
+#endif
+
 void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x) {
     lin_raw(w, x, y, n, x_h, rows_per_x, true);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
@@ -18973,6 +18997,9 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
         return;
     }
+#endif
+#if defined(STRATA_GPU_SYCL)
+    if (n == 1 && xq && w1.type == w2.type && w1.n_in == w2.n_in) return lin_same_x({{&w1, y1}, {&w2, y2}}, x, n, xq);
 #endif
     const bool pair = xq && n >= 2 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f &&
                       w2.scale == 1.0f && !(mmq_ && n >= kStageRows);

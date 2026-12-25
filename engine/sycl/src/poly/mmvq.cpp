@@ -1264,6 +1264,10 @@ void native_mmvq_many(int ggml_type, const NativeMmvqMany& m, int n_in, void* st
     if (ggml_type == 8 && xe2::q8_many(q(stream).q, m.w, m.x_q8_1, m.y, m.n_out, m.count, n_in)) return;
     many_launch(&ggml_type, true, m, n_in, stream);
 }
+bool native_mmvq_same_x(int ggml_type, const void* const* w, const void* x_q8_1, float* const* y, const int* n_out, int count,
+                        int n_in, void* stream) {
+    return xe2::same_x(q(stream).q, ggml_type, w, x_q8_1, y, n_out, count, n_in);
+}
 bool native_mmvq_mixed_fits(const int* types, const NativeMmvqMany& m, int n_in) {
     return many_fit(types, false, m, n_in);
 }

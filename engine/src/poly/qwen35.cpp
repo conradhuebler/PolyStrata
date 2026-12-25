@@ -911,8 +911,14 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
 void Qwen35::gdn(Block& B, int n) {
     {
         SameX same(*this);
-        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
-        lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+#if defined(STRATA_GPU_SYCL)
+        if (n == 1 && xq_) lin_same_x({{&B.wqkv, proj_}, {&B.wz, z_}, {&B.alpha, alpha_}, {&B.beta, beta_}}, xn_, n, xq_);
+        else
+#endif
+        {
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+        }
     }
 #if !defined(STRATA_GPU_METAL)
     if (rows_of_) {   // step(): each sequence's rows with its own convolution and state, all sequences a launch
