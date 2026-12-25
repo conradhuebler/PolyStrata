@@ -767,6 +767,43 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     if (rows <= 0) return;
     size_t pitch;   // a prompt's rows may lie in q4_split_2d()'s source (q4_split_view.hpp)
     const float* xs = q4_split_view(x, size_t(channels), &pitch);
+    // A prompt batch: CB rows a work-item, the three before them from x (the first ones' from the state).  One work-item
+    // a channel for all rows kept a discrete card's threads mostly idle.  The same sums, so the same bits.
+    constexpr int CB = 16;
+    static const bool blocks_on = [] {   // STRATA_SYCL_CONV_BLOCKS=0: one work-item a channel for any batch
+        const char* v = std::getenv("STRATA_SYCL_CONV_BLOCKS");
+        return !(v && v[0] == '0');
+    }();
+    if (blocks_on && rows >= 4 * CB && !snap && out != xs) {
+        q(stream).parallel_for(sycl::range<2>(size_t(rows + CB - 1) / CB, size_t(channels)), [=](sycl::id<2> id) {
+            const size_t c = id[1];
+            const int r0 = int(id[0]) * CB, r1 = sycl::min(rows, r0 + CB);
+            const float* wc = w + 4 * c;
+            const float* xc = xs + c;
+            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+            float* st = state + c * 3;
+            float s0, s1, s2;
+            if (r0 == 0) {
+                s0 = st[0], s1 = st[1], s2 = st[2];
+            } else {
+                s0 = xc[size_t(r0 - 3) * pitch], s1 = xc[size_t(r0 - 2) * pitch], s2 = xc[size_t(r0 - 1) * pitch];
+            }
+            for (int row = r0; row < r1; ++row) {
+                const float v = xc[size_t(row) * pitch];
+                const float y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+                s0 = s1;
+                s1 = s2;
+                s2 = v;
+                out[size_t(row) * channels + c] = y * sigmoid(y);
+            }
+            if (r0 == 0) {   // the only reader of the state leaves the next batch's, the last three rows of x
+                st[0] = xc[size_t(rows - 3) * pitch];
+                st[1] = xc[size_t(rows - 2) * pitch];
+                st[2] = xc[size_t(rows - 1) * pitch];
+            }
+        });
+        return;
+    }
     q(stream).parallel_for(sycl::range<1>(size_t(channels)), [=](sycl::id<1> id) {
         const int c = (int) id[0];
         const float* wc = w + 4 * size_t(c);
