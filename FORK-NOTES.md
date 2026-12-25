@@ -56,13 +56,33 @@ order. It has **not** been rebased onto the current upstream `main`.
 - **Kolibri 1.1 does not load** (`expert_gating_func` is 2, the engine requires 5). Nothing was done about it.
 - **Per-kernel limits are unknown for the heavy prompt-reading kernels** (`i8m_kernel`, `gemm_cpasync`): `ncu` was not
   allowed on the test machine, so only `nsys` timings exist.
-- Context length: up to 204,800 tokens was run for Nano (one 148K-token prompt, n=2). Longer contexts are being
-  tested and are **not** covered here.
+- **Long context** (one run per depth, so n=1): Nano with `--max-context 1048576` on 4 cards, Kolibri 1 with 262144 on
+  one card (`STRATA_POLY_OMNI_TREE=0`), Ornith Quality with 262144 on 4 cards all loaded and answered a needle-in-a-haystack
+  question correctly (29 of 29 runs, 3 depths each, a single needle in filler text without look-alike distractors). That
+  is not a quality result. Prompt reading is slow: Nano 944k tokens took about 47 min to the first token, Kolibri 233k
+  tokens about 10 min on one card. Generation slows with the context (Kolibri 11.4 to 70.9 ms/token at 233k, Nano 13.5 to
+  33.9 ms/token at 944k; the "short" baselines come from a different measurement setup, so only differences between the
+  long-context points are reliable). One Nano run at 944k tokens answered with 713 tokens and a repetition share of 0.14
+  (n=1, cause unknown). On Kolibri with one card the VRAM peak was 19,843 of about 20,470 MiB.
 
 ## Not checked at all
 
 Windows/macOS/HIP/Metal builds, BasinKV, the CPU-expert path for Nano, parallel decode in the server with simultaneous
 users, VRAM overhead of the peer mapping, output quality of any model.
+
+## Open risks in the commits (found by reading, not reproduced)
+
+- `cec248ed3` (graphs for the recurrent layers): the per-layer address hash is kept per layer, while the recordings are
+  parked per sequence. With two or more sequences a parked sequence may then lose its graphs for good (about 72.7 instead
+  of 74.1 tok/s). It would cost speed only, not correctness. **A test with alternating requests on one card did not show
+  it** (the same 32 fallbacks to single launches in the old and in a patched binary), so it is a suspicion, not a result.
+  The commit message says 28 blocks; the model has 32 recurrent layers.
+- `2e82508c0` (peer copy between cards): the copy is not strictly ordered against the target card's remaining work. No
+  failure was found; the evidence is empirical only (22 of 22 texts equal). The "+0.31 %" was measured with the binary of
+  an earlier build state (h2), the commit is h3.
+- With `--check-batch 2` on a single card (Nano's experts partly in RAM), sequence 1 diverged from its single run after 15
+  of 64 tokens (one run, also on the unpatched commit). On 4 cards the check passed 4 x 64.
+- Nano speed-up claims for the single-run profiles ("6.5 % launch gaps", 0.92 % hand-over share) are n=1.
 
 ## A correction worth knowing about
 
