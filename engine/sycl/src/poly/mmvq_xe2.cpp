@@ -551,22 +551,28 @@ template <> struct KFmt<13> {   // d, dmin, scales[12], qh[32], qs[128]
         return acc + fmadd(d, sd, simd<float, 16>(nd * sm));
     }
 };
-template <int TY, int PB, int ROWS> struct KKernel {
+// C columns of inputs, back to back, and their outputs n_out apart: a row's weights are read once, and the compiler
+// takes a block's codes apart once.
+template <int TY, int PB, int ROWS, int C = 1> struct KKernel {
     using F = KFmt<TY>;
     static constexpr int PIECE = PB * F::BYTES, STEP = PB % 2 ? 2 : 1;
     KProduct p;
     int nb, threads;   // blocks a row, threads a matrix
-    template <int ODD> XE_AI void piece(int b0, const uint8_t* w, const int* xp, simd<float, 16> (&a0)[ROWS], simd<float, 16> (&a1)[ROWS]) const {
-        typename F::X x[PB];
-        unroll<PB>([&](auto i) XE_AI { F::prepare(xp + (b0 + i) * 72, x[i]); });
+    template <int ODD> XE_AI void piece(int b0, const uint8_t* w, const int* xp, simd<float, 16> (&a0)[ROWS * C], simd<float, 16> (&a1)[ROWS * C]) const {
+        typename F::X x[PB * C];
+        unroll<C>([&](auto c) XE_AI {
+            unroll<PB>([&](auto i) XE_AI { F::prepare(xp + (nb * c + b0 + i) * 72, x[PB * c + i]); });
+        });
         unroll<ROWS>([&](auto r) XE_AI {
             simd<int, PIECE / 4> raw;
             load_dwords<PIECE / 4, F::BYTES * PB % 8 ? 64 : 128>(reinterpret_cast<const int*>(w + size_t(r) * nb * F::BYTES + size_t(b0) * F::BYTES), raw);
             simd<uint8_t, PIECE> wb = raw.template bit_cast_view<uint8_t>();
             unroll<PB>([&](auto i) XE_AI {
                 constexpr int I = decltype(i)::value;
-                if constexpr ((I + ODD) % 2 == 0) a0[r] = F::template add<I * F::BYTES>(wb, x[I], a0[r]);
-                else a1[r] = F::template add<I * F::BYTES>(wb, x[I], a1[r]);
+                unroll<C>([&](auto c) XE_AI {
+                    simd<float, 16>& to = (I + ODD) % 2 == 0 ? a0[r * C + c] : a1[r * C + c];
+                    to = F::template add<I * F::BYTES>(wb, x[PB * c + I], to);
+                });
             });
         });
     }
@@ -577,21 +583,23 @@ template <int TY, int PB, int ROWS> struct KKernel {
         if (p.table) w = static_cast<const uint8_t*>(p.table[p.ids[j]]) + p.offset;
         w += size_t(t) * ROWS * nb * F::BYTES;
         const int* xp = reinterpret_cast<const int*>(static_cast<const uint8_t*>(p.x) + size_t(j / p.x_every) * p.x_stride);
-        simd<float, 16> a0[ROWS], a1[ROWS];
-        unroll<ROWS>([&](auto r) XE_AI { a0[r] = 0.0f, a1[r] = 0.0f; });
+        simd<float, 16> a0[ROWS * C], a1[ROWS * C];
+        unroll<ROWS * C>([&](auto r) XE_AI { a0[r] = 0.0f, a1[r] = 0.0f; });
         for (int b = 0; b < nb; b += STEP * PB) {
             piece<0>(b, w, xp, a0, a1);
             if constexpr (STEP == 2) piece<1>(b + PB, w, xp, a0, a1);
         }
-        simd<float, ROWS> out;
-        unroll<ROWS>([&](auto r) XE_AI { out[r] = tree_sum(a0[r], a1[r]); });
-        es::block_store<float, ROWS>(p.y + size_t(j) * p.y_stride + t * ROWS, out);
+        unroll<C>([&](auto c) XE_AI {
+            simd<float, ROWS> out;
+            unroll<ROWS>([&](auto r) XE_AI { out[r] = tree_sum(a0[r * C + c], a1[r * C + c]); });
+            es::block_store<float, ROWS>(p.y + size_t(j) * p.y_stride + (size_t(c) * threads + t) * ROWS, out);
+        });
     }
 };
-template <int TY, int PB, int ROWS> void k_launch(sycl::queue& q, const KProduct& p, int n_in, int n_out) {
+template <int TY, int PB, int ROWS, int C = 1> void k_launch(sycl::queue& q, const KProduct& p, int n_in, int n_out) {
     const int threads = n_out / ROWS;
     q.parallel_for(sycl::nd_range<2>({size_t(p.count), size_t(threads + WG - 1) / WG * WG}, {1, WG}),
-                   [k = KKernel<TY, PB, ROWS>{p, n_in / 256, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+                   [k = KKernel<TY, PB, ROWS, C>{p, n_in / 256, threads}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
 }
 
 // ---- F32, 2560 or 2048 inputs: gemv_sg_nw()'s sums (basic.cpp), of TH = 1,024 or 512 threads an output.  Thread i's sum
@@ -853,6 +861,31 @@ bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out) {
     else if (ty == 13 && (n_in == 512 || n_in == 2048)) k_launch<13, 2, 2>(q, p, n_in, n_out);
     // Ornith 35B, 1, 2 and 4 rows a thread: 111.7, 109.3, 105.7 tok/s
     else if (ty == 14 && (n_in == 512 || n_in == 2048 || n_in == 4096)) k_launch<14, 2, 1>(q, p, n_in, n_out);
+    else return false;
+    return true;
+}
+
+bool k_cols(sycl::queue& q, int ty, const void* w, const void* x, float* y, int n_in, int n_out, int cols) {
+    if (cols < 2 || cols > 4 || n_in % 512 || n_out < 4 || n_out % 4 || !card_ok(q)) return false;
+    if (!aligned(w, 8) || !aligned(x, 4) || !aligned(y, 4)) return false;
+    KProduct p;
+    p.w = w, p.x = x, p.y = y;
+    // Rows a thread, on an Arc Pro B70 with 4 columns, 1 and 2 rows (mmvq.cpp's kernel): Q6_K 2560 x 128000 583, 504 us
+    // (966); Q3_K 6144 x 2560 36.8, 27.0 (57.8); Q2_K 2560 x 6144 25.1, 23.5 (26.2), but 2560 x 512 6.6, 9.3 (6.5)
+    auto go = [&](auto t) {
+        constexpr int TY = decltype(t)::value;
+        auto r = [&](auto rows) {
+            constexpr int ROWS = decltype(rows)::value;
+            if (cols == 2) k_launch<TY, 2, ROWS, 2>(q, p, n_in, n_out);
+            else if (cols == 3) k_launch<TY, 2, ROWS, 3>(q, p, n_in, n_out);
+            else k_launch<TY, 2, ROWS, 4>(q, p, n_in, n_out);
+        };
+        if (n_out <= 1024) r(std::integral_constant<int, 1>{});
+        else r(std::integral_constant<int, 2>{});
+    };
+    if (ty == 10) go(std::integral_constant<int, 10>{});
+    else if (ty == 11) go(std::integral_constant<int, 11>{});
+    else if (ty == 14) go(std::integral_constant<int, 14>{});
     else return false;
     return true;
 }
