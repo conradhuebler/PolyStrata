@@ -65677,6 +65677,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_ALL_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 714,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: a prompt batch's attention over all keys, 8 heads of 256 values a KV head, by attend_batch_mkl() as before (Ornith, 10,247-token prompt on one B70: 4,333 -> 4,890 tok/s with it on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_ATTN_DEC",
    "backends": [
     "sycl"
@@ -65684,7 +65717,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1716,
+     "line": 1717,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66439,7 +66472,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1132,
+     "line": 1133,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66589,11 +66622,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "7ab7fc1523",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7ab7fc1523",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "=2: a prompt batch's gdp_recurrence() with two state columns a sub-group, as before (the same bits; 12,000-token prompt on two B70: 4,220 -> 4,440 tok/s with one).",
@@ -68402,7 +68435,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 627,
+     "line": 696,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68468,7 +68501,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 467,
+     "line": 504,
      "backend": "sycl",
      "fn": "getenv"
     }

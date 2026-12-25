@@ -2264,6 +2264,9 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                   size_t work_halves, const float* sinks, float* ml_out, const AttnBias* bias) {
     (void) blas, (void) work, (void) kwork, (void) vwork, (void) work_halves;
     if (bias && bias->table) throw std::runtime_error("attend_batch: no learned position bias on SYCL yet");
+    if (kcache && vcache && !kq8.codes && !vq8.codes && !window && !ring && rows >= 32 && !whole && !sinks && !ml_out && !bias &&
+        xe2::all_batch(strata::sycl_dev::q(stream).q, q, kcache, vcache, (long long) pos, rows, n_head, kv_heads, dim, scale, out))
+        return;
     if (kcache && vcache && !kq8.codes && !vq8.codes && !window && !ring && !whole && !sinks && !ml_out && !bias &&
         attend_batch_mkl(q, kcache, vcache, pos, rows, score, score_floats, work, out, dim, n_head, kv_heads, scale, stream))
         return;
