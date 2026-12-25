@@ -149,13 +149,20 @@ void streams3() {
 
 void gdp() {
     const int H = 24, D = 128, V = 128, R = 3;
-    for (int rows : {1, 7}) {
+    for (int rows : {1, 7, 40}) {
         auto q = rnd(size_t(rows) * H * D, 0.1f), k = rnd(size_t(rows) * R * H * D, 0.1f), v = rnd(size_t(rows) * R * H * V), al = rnd(size_t(rows) * H),
              be = rnd(size_t(rows) * R * H), dt = rnd(H), a = rnd(H), s = rnd(size_t(H) * V * D);
         for (float& x : a) x = -std::fabs(x) * 0.1f;
         Dv<float> dq(q), dk(k), dv(v), dal(al), dbe(be), ddt(dt), da(a), ds(s), o(size_t(rows) * H * V), sn(2 * s.size());
         const unsigned snaps = rows == 1 ? 1u : 0b0100100u;
         nc::gdp_recurrence(dq.p, dk.p, dv.p, dal.p, dbe.p, ddt.p, da.p, ds.p, o.p, rows, H, D, V, R, 0, nullptr, sn.p, s.size(), snaps);
+        if (rows == 40) {   // a batch's kernel against two batches of the few tokens' one
+            Dv<float> s2(s), o2(size_t(rows) * H * V);
+            for (int t = 0; t < rows; t += 20)
+                nc::gdp_recurrence(dq.p + size_t(t) * H * D, dk.p + size_t(t) * R * H * D, dv.p + size_t(t) * R * H * V, dal.p + size_t(t) * H,
+                                   dbe.p + size_t(t) * R * H, ddt.p, da.p, s2.p, o2.p + size_t(t) * H * V, 20, H, D, V, R, 0, nullptr);
+            same("gdp_recurrence batch bits", o.host() == o2.host() && ds.host() == s2.host());
+        }
         std::vector<float> want(size_t(rows) * H * V), snap;
         for (int t = 0; t < rows; ++t) {
             for (int h = 0; h < H; ++h)
@@ -176,7 +183,7 @@ void gdp() {
                     for (int i = 0; i < D; ++i) y += double(c[i]) * q[(size_t(t) * H + h) * D + i];
                     want[(size_t(t) * H + h) * V + j] = float(y);
                 }
-            if (snaps & (1u << t)) snap.insert(snap.end(), s.begin(), s.end());
+            if (t < 32 && (snaps & (1u << t))) snap.insert(snap.end(), s.begin(), s.end());
         }
         near("gdp_recurrence out", o.host(), want, 1e-5);
         near("gdp_recurrence state", ds.host(), s, 1e-5);

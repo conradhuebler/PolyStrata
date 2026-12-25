@@ -300,11 +300,12 @@ void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_
 namespace {
 // A sub-group owns two columns of a head's state and runs the updates of every token on them, its PER * 32 values of
 // a column in registers; the next update's operands are loaded while this one is computed.
-template <int PER>
+// COLS 1: one column a sub-group (a prompt batch's: twice the threads, the same sums).
+template <int PER, int COLS = 2>
 inline void gdp_columns(int h, int j, int lane, const float* qn, const float* kn, const float* vv, const float* alpha,
                         const float* beta, const float* dt, const float* ssm_a, float* s, float* out, int steps, int heads,
                         int dim, int v_dim, int r, float* snap, size_t snap_stride, unsigned snaps, size_t out_row) {
-    const bool two = j + 1 < v_dim;
+    const bool two = COLS == 2 && j + 1 < v_dim;
     const size_t k_row = size_t(heads) * dim, v_row = size_t(heads) * v_dim;
     const size_t k_at = size_t(h) * dim + lane, v_at = size_t(h) * v_dim + j;
     float *s0 = s + v_at * dim + lane, *s1 = s0 + dim;
@@ -337,28 +338,34 @@ inline void gdp_columns(int h, int j, int lane, const float* qn, const float* kn
         }
         if (u == 0) {
 #pragma unroll
-            for (int k = 0; k < PER; ++k) c0[k] *= decay, c1[k] *= decay;
+            for (int k = 0; k < PER; ++k) {
+                c0[k] *= decay;
+                if constexpr (COLS == 2) c1[k] *= decay;
+            }
         }
         sycl::float2 sk(0.0f, 0.0f);
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             sk[0] = sycl::fma(c0[k], ks[k], sk[0]);
-            sk[1] = sycl::fma(c1[k], ks[k], sk[1]);
+            if constexpr (COLS == 2) sk[1] = sycl::fma(c1[k], ks[k], sk[1]);
         }
-        const float g = sigmoid(b), d0 = (v0 - sg_sum(sk[0])) * g, d1 = (v1 - sg_sum(sk[1])) * g;
+        const float g = sigmoid(b), d0 = (v0 - sg_sum(sk[0])) * g;
+        float d1 = 0.0f;
+        if constexpr (COLS == 2) d1 = (v1 - sg_sum(sk[1])) * g;
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             c0[k] = sycl::fma(ks[k], d0, c0[k]);
-            c1[k] = sycl::fma(ks[k], d1, c1[k]);
+            if constexpr (COLS == 2) c1[k] = sycl::fma(ks[k], d1, c1[k]);
         }
         if (last) {
             float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
                 o0 = sycl::fma(c0[k], qs[k], o0);
-                o1 = sycl::fma(c1[k], qs[k], o1);
+                if constexpr (COLS == 2) o1 = sycl::fma(c1[k], qs[k], o1);
             }
-            o0 = sg_sum(o0), o1 = sg_sum(o1);
+            o0 = sg_sum(o0);
+            if constexpr (COLS == 2) o1 = sg_sum(o1);
             if (lane == 0) {
                 out[size_t(t) * out_row + v_at] = o0;
                 if (two) out[size_t(t) * out_row + v_at + 1] = o1;
@@ -398,6 +405,18 @@ void gdp_launch(const float* qn, const float* kn, const float* vv, const float* 
                 float* snap, size_t snap_stride, unsigned snaps) {
     const int steps = rows * r, pairs = (v_dim + 1) / 2;
     if (steps <= 0) return;
+    static const bool one_on = [] {   // STRATA_SYCL_GDP_COLS=2: two columns a sub-group for any batch
+        const char* v = std::getenv("STRATA_SYCL_GDP_COLS");
+        return !(v && v[0] == '2');
+    }();
+    if (one_on && rows >= 32) {
+        launch(stream, grid(unsigned(heads * v_dim), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
+            const Cu c{it};
+            gdp_columns<PER, 1>(c.bx() / v_dim, c.bx() % v_dim, c.tx(), qn, kn, vv, alpha, beta, dt, ssm_a, s, out, steps, heads,
+                                dim, v_dim, r, snap, snap_stride, snaps, size_t(heads) * v_dim);
+        });
+        return;
+    }
     launch(stream, grid(unsigned(heads * pairs), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
         const Cu c{it};
         gdp_columns<PER>(c.bx() / pairs, (c.bx() % pairs) * 2, c.tx(), qn, kn, vv, alpha, beta, dt, ssm_a, s, out, steps, heads,
