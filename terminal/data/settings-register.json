@@ -3371,11 +3371,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "4fe1a9fb9f",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "4fe1a9fb9f",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Bienenelfe 1.1: =0 makes a prompt batch's routing products with the kernel instead of oneMKL (another order of the sums)",
@@ -9888,14 +9888,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen35.cpp",
-     "line": 571,
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 3865,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 3865,
+     "file": "engine/src/poly/qwen35.cpp",
+     "line": 578,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9934,14 +9934,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen35.cpp",
-     "line": 582,
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 3869,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 3869,
+     "file": "engine/src/poly/qwen35.cpp",
+     "line": 589,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16371,7 +16371,7 @@
     },
     {
      "file": "engine/src/poly/qwen35.cpp",
-     "line": 595,
+     "line": 602,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -65717,7 +65717,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1543,
+     "line": 1637,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65926,7 +65926,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 1131,
+     "line": 1134,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65961,7 +65961,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2770,
+     "line": 2776,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66439,7 +66439,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 1032,
+     "line": 1053,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66650,7 +66650,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/basic.cpp",
-     "line": 258,
+     "line": 260,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67192,7 +67192,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2751,
+     "line": 2757,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67227,7 +67227,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2755,
+     "line": 2761,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67262,7 +67262,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2584,
+     "line": 2590,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67297,19 +67297,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2601,
+     "line": 2607,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2617,
+     "line": 2623,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2628,
+     "line": 2634,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67344,7 +67344,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2807,
+     "line": 2813,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67379,7 +67379,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2651,
+     "line": 2657,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67414,7 +67414,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2576,
+     "line": 2582,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67484,7 +67484,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq.cpp",
-     "line": 2847,
+     "line": 2853,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67535,11 +67535,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "487692e5d0",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "487692e5d0",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, NemoChonk on two cards that hold every expert: =0 keeps a layer's experts on the card that runs the layer instead of the other one (the same bits)",
@@ -68230,6 +68230,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN35_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen35.cpp",
+     "line": 165,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "0: a decoded token's small kernels of Qwen3.5, Qwen3.6 and Ornith on SYCL are launches of their own",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_ROUTING_AUDIT_FILE",
    "backends": [
     "sycl"
@@ -68303,7 +68336,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/attend_xe2.cpp",
-     "line": 249,
+     "line": 266,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68336,7 +68369,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq_xe2.cpp",
-     "line": 627,
+     "line": 776,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68369,7 +68402,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq_xe2.cpp",
-     "line": 705,
+     "line": 918,
      "backend": "sycl",
      "fn": "getenv"
     }

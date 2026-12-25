@@ -272,6 +272,17 @@ void norm_add_norm_q8(const float* x, const float* w1, float* r, const float* w2
 /// moe_sum() onto acc, whose rms_norm() is added to r; acc and tmp are not to be read after it.
 void moe_sum_norm_add(const float* x, const float* wts, float* acc, const float* w, float* r, float* tmp, int n, int n_used,
                       int rows, float eps, void* stream);
+/// gemv_f32() of one output a row and its sigmoid;
+void gate_sigmoid(const float* w, const float* x, float* g, int n, int rows, void* stream);
+/// acc times its row's gate, moe_sum() onto it, native_add_rms_norm_q8_1() of r plus that (y null: only the sum into r);
+/// acc is not to be read after it;
+void moe_sum_gate_add_norm_q8(const float* x, const float* wts, float* acc, const float* gate, float* r, const float* w,
+                              float* y, void* yq, int n, int n_used, int rows, float eps, void* stream);
+/// conv4_silu() of x, gdn_step() and native_quantize_q8_1() of its output, for the few tokens of a window.
+void gdn_decode_q8(const float* x, float* past, const float* conv, float* qkv, float* alpha, float* beta, const float* dt,
+                   const float* a, float* s, const float* z, const float* o_norm, float* out, void* out_q8, int dim, int n_head,
+                   int k_heads, int rows, float norm_eps, void* stream, float* conv_snap = nullptr, float* s_snap = nullptr,
+                   size_t stride = 0, unsigned snaps = 0);
 
 // ---- Bienenelfe 1.1 (Kolibri 1.1): sparse attention over keys and values rounded to NVFP4 (src/poly/bienenelfe.cpp)
 

@@ -61,6 +61,7 @@ protected:
         return total;
     }
     bool supports_moe_agg() const override { return true; }
+    bool moe_sum_later(int n) const override { return fused_ && n >= 1 && n < 32 && whole_rec_ && !bell_ && !rows_of_ && !in_step_; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void prefetch_layer(int il, int n) override;
@@ -216,6 +217,8 @@ private:
     bool fattn_ = false;               ///< a prompt batch through fattn_q8() / fattn_f16() (STRATA_FATTN=0: never)
     bool fdec_ = false;                ///< a few tokens through fdec_q8() / fdec_f16() (STRATA_FDEC=0: never)
     int64_t fdec_from_ = 0;            ///< ...once the cache holds this many positions (STRATA_FDEC=1: from the first)
+    bool pending_moe_ = false;         ///< layer_tail() left the experts' sum and the shared expert's gate to it too
+    bool fused_ = false;               ///< a decoded token's small kernels in one launch where they follow each other (SYCL)
     bool pending_ffn_add_ = false;     ///< layer_tail() deferred fo_ += into the next layer_head()'s add+norm+q8
     bool hip_value_split_logged_ = false;   ///< STRATA_HIP_VALUE_SPLIT has reported its availability
     // --kv-resident: two staging buffers (ping-pong) for the cold rows read from host RAM, with a stream of their own
