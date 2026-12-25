@@ -246,36 +246,54 @@ void gdp_conv3_silu_decode(const float* q_in, const float* k_in, const float* v_
 }
 
 // gdp_conv3_silu_decode() and l2_norm_qk_decode() in one launch, their bits: a sub-group a row of q and of k, then 32
-// channels of v a sub-group.
+// channels of v a sub-group.  Up to 4 tokens: out holds all of theirs of q, then of k, then of v, and the convolution's
+// state after token t goes to a snapshot, as conv4_silu() has it.
 void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows, int k_rows, int width,
-                           int v_channels, float eps, float q_scale, float k_scale, void* stream) {
-    if (width % 32 || v_channels % 32) throw std::invalid_argument("nemochonk gdp_conv3_norm_decode: whole sub-groups");
+                           int v_channels, float eps, float q_scale, float k_scale, void* stream, int tokens, float* snap, size_t snap_stride, unsigned snaps) {
+    if (width % 32 || v_channels % 32 || tokens < 1 || tokens > 4) throw std::invalid_argument("nemochonk gdp_conv3_norm_decode: whole sub-groups, 1 to 4 tokens");
     const int rows = q_rows + k_rows;
+    const auto go = [&](auto count) {   // a kernel a number of tokens
+    constexpr int T = decltype(count)::value;
     launch(stream, grid(unsigned(rows + v_channels / 32), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
         const Cu c{it};
-        const bool norm = c.bx() < rows;
+        const bool norm = c.bx() < rows, isq = c.bx() < q_rows;
+        const size_t qn = size_t(q_rows) * width, kn = size_t(k_rows) * width;
+        // channel base + i of q, k and v counted through is channel own + i of its part
         const size_t base = norm ? size_t(c.bx()) * width : size_t(rows) * width + size_t(c.bx() - rows) * 32;
+        const size_t own = base - (isq ? 0 : norm ? qn : qn + kn), all = isq ? qn : norm ? kn : size_t(v_channels);
+        const float* x = (isq ? q_in : norm ? k_in : v_in) + own;
+        float* y = out + (isq ? 0 : norm ? qn : qn + kn) * T + own;
         const int n = norm ? width : 32;
-        // x[i]: channel i of q, k and v counted through
-        const float* x = c.bx() < q_rows ? q_in : norm ? k_in - size_t(q_rows) * width : v_in - size_t(rows) * width;
-        const auto conv = [&](size_t i) {
-            const float* wc = w + i * 4;
-            float* st = state + i * 3;
-            const float s0 = st[0], s1 = st[1], s2 = st[2], v = x[i];
-            const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
-            st[0] = s1, st[1] = s2, st[2] = v;
-            return y * sigmoid(y);
-        };
-        float ss = 0.0f;
+        float ss[T] = {};
         for (int i = c.tx(); i < n; i += 32) {
-            const float y = conv(base + i);
-            out[base + i] = y;
-            ss += y * y;
+            const float* wc = w + (base + i) * 4;
+            float* st = state + (base + i) * 3;
+            float s0 = st[0], s1 = st[1], s2 = st[2];
+            for (int t = 0; t < T; ++t) {
+                const float v = x[t * all + i];
+                const float a = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3], o = a * sigmoid(a);
+                s0 = s1, s1 = s2, s2 = v;
+                y[t * all + i] = o;
+                ss[t] += o * o;
+                if (snap && (snaps >> t & 1u)) {
+                    float* m = snap + size_t(sycl::popcount(snaps & ((1u << t) - 1u))) * snap_stride + (base + i) * 3;
+                    m[0] = s0, m[1] = s1, m[2] = s2;
+                }
+            }
+            st[0] = s0, st[1] = s1, st[2] = s2;
         }
         if (!norm) return;
-        const float s = (c.bx() < q_rows ? q_scale : k_scale) / sycl::sqrt(sg_sum(ss) + eps);
-        for (int i = c.tx(); i < n; i += 32) out[base + i] *= s;
+        for (int t = 0; t < T; ++t) {
+            const float s = (isq ? q_scale : k_scale) / sycl::sqrt(sg_sum(ss[t]) + eps);
+            for (int i = c.tx(); i < n; i += 32) y[t * all + i] *= s;
+        }
     });
+    };
+    using std::integral_constant;
+    if (tokens == 1) go(integral_constant<int, 1>{});
+    else if (tokens == 2) go(integral_constant<int, 2>{});
+    else if (tokens == 3) go(integral_constant<int, 3>{});
+    else go(integral_constant<int, 4>{});
 }
 
 namespace {
@@ -284,7 +302,7 @@ namespace {
 template <int PER>
 inline void gdp_columns(int h, int j, int lane, const float* qn, const float* kn, const float* vv, const float* alpha,
                         const float* beta, const float* dt, const float* ssm_a, float* s, float* out, int steps, int heads,
-                        int dim, int v_dim, int r, float* snap, size_t snap_stride, unsigned snaps) {
+                        int dim, int v_dim, int r, float* snap, size_t snap_stride, unsigned snaps, size_t out_row) {
     const bool two = j + 1 < v_dim;
     const size_t k_row = size_t(heads) * dim, v_row = size_t(heads) * v_dim;
     const size_t k_at = size_t(h) * dim + lane, v_at = size_t(h) * v_dim + j;
@@ -341,8 +359,8 @@ inline void gdp_columns(int h, int j, int lane, const float* qn, const float* kn
             }
             o0 = sg_sum(o0), o1 = sg_sum(o1);
             if (lane == 0) {
-                out[size_t(t) * v_row + v_at] = o0;
-                if (two) out[size_t(t) * v_row + v_at + 1] = o1;
+                out[size_t(t) * out_row + v_at] = o0;
+                if (two) out[size_t(t) * out_row + v_at + 1] = o1;
             }
             if (snap && t < 32 && (snaps & (1u << t))) {
                 float* m = snap + size_t(sycl::popcount(snaps & ((1u << t) - 1u))) * snap_stride + v_at * dim + lane;
@@ -382,7 +400,7 @@ void gdp_launch(const float* qn, const float* kn, const float* vv, const float* 
     launch(stream, grid(unsigned(heads * pairs), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
         const Cu c{it};
         gdp_columns<PER>(c.bx() / pairs, (c.bx() % pairs) * 2, c.tx(), qn, kn, vv, alpha, beta, dt, ssm_a, s, out, steps, heads,
-                         dim, v_dim, r, snap, snap_stride, snaps);
+                         dim, v_dim, r, snap, snap_stride, snaps, size_t(heads) * v_dim);
     });
 }
 }  // namespace
@@ -429,26 +447,35 @@ void gdp_gate_norm_q8(const float* o, const float* gate, const float* ssm_norm, 
         gate_norm_head(o + size_t(c.bx()) * v_dim, gate, ssm_norm, y, y_q8, c.bx(), c.bx() % heads, v_dim, eps, c.tx());
     });
 }
-// gdp_recurrence() and gdp_gate_norm_q8() of one token in one launch, their bits: a work-group a head, whose sub-groups
-// leave their columns' outputs in local memory for the first of them.  False: not this shape, nothing launched.
+// gdp_recurrence() and gdp_gate_norm_q8() of up to 4 tokens in one launch, their bits: a work-group a head, whose sub-groups
+// leave their columns' outputs in local memory for the first of them, one a token.  False: not this shape, nothing launched.
 bool gdp_recurrence_gate_q8(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                             const float* beta, const float* dt_bias, const float* ssm_a, float* state, const float* gate,
                             const float* ssm_norm, float* y, void* y_q8, int heads, int dim, int v_dim, int r, float eps,
-                            void* stream) {
-    if (heads <= 0 || v_dim % 32 || v_dim > 64 || (dim != 128 && dim != 64)) return false;
-    auto go = [&](auto per) {
+                            void* stream, int rows, float* snap, size_t snap_stride, unsigned snaps) {
+    if (heads <= 0 || rows < 1 || rows > 4 || v_dim < 2 * rows || v_dim % 32 || v_dim > 64 || (dim != 128 && dim != 64)) return false;
+    auto go = [&](auto per, auto one) {   // one token that leaves no snapshot has a kernel of its own
         constexpr int PER = decltype(per)::value;
-        with_local(stream, grid(unsigned(heads), 1, 1, unsigned(v_dim / 2 * 32)), size_t(v_dim), [=](const sycl::nd_item<3>& it, float* o) {
+        constexpr bool ONE = decltype(one)::value;
+        with_local(stream, grid(unsigned(heads), 1, 1, unsigned(v_dim / 2 * 32)), size_t(v_dim) * rows, [=](const sycl::nd_item<3>& it, float* o) {
             const Cu c{it};
             const int h = c.bx(), lane = c.tx() & 31, sg = c.tx() >> 5;
-            gdp_columns<PER>(h, sg * 2, lane, q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, o - size_t(h) * v_dim, r,
-                             heads, dim, v_dim, r, nullptr, 0, 0);
+            gdp_columns<PER>(h, sg * 2, lane, q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, o - size_t(h) * v_dim, ONE ? r : rows * r,
+                             heads, dim, v_dim, r, ONE ? nullptr : snap, ONE ? 0 : snap_stride, ONE ? 0u : snaps, size_t(v_dim));
             sync_block(it);
-            if (sg == 0) gate_norm_head(o, gate, ssm_norm, y, y_q8, h, h, v_dim, eps, lane);
+            if constexpr (ONE) {
+                if (sg == 0) gate_norm_head(o, gate, ssm_norm, y, y_q8, h, h, v_dim, eps, lane);
+            } else if (sg < rows) {
+                gate_norm_head(o + size_t(sg) * v_dim, gate, ssm_norm, y, y_q8, sg * heads + h, h, v_dim, eps, lane);
+            }
         });
     };
-    if (dim == 128) go(std::integral_constant<int, 4>{});
-    else go(std::integral_constant<int, 2>{});
+    const auto both = [&](auto per) {
+        if (rows == 1 && !snap) go(per, std::true_type{});
+        else go(per, std::false_type{});
+    };
+    if (dim == 128) both(std::integral_constant<int, 4>{});
+    else both(std::integral_constant<int, 2>{});
     return true;
 }
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads, int v_dim,

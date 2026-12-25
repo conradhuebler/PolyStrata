@@ -135,7 +135,9 @@ template <int NB, int PB, int ROWS, int C> struct Q8Cols {
     int n_out;
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
         const int r0 = int(it.get_global_id(0)) * ROWS;
-        if (r0 >= n_out) return;
+        if (r0 < n_out) rows(r0);
+    }
+    XE_AI void rows(int r0) const {
         simd<float, 16> a[ROWS * C * 2];
         unroll<ROWS * C * 2>([&](auto i) XE_AI { a[i] = 0.0f; });
         for (int b0 = 0; b0 < NB; b0 += PB) {
@@ -185,6 +187,21 @@ template <int NB, int PB, int ROWS, int C> struct Q8Cols {
             unroll<ROWS>([&](auto r) XE_AI { out[int(r)] = tree_sum(a[(r * C + j) * 2], a[(r * C + j) * 2 + 1]); });
             es::block_store<float, ROWS>(y + size_t(j) * n_out + r0, out, es::properties{es::alignment<4>});
         });
+    }
+};
+// Several matrices of one input in a launch: a thread's row is one matrix's.
+template <int NB, int PB, int C> struct Q8ColsMany {
+    int count;
+    const uint8_t* x;
+    const uint8_t* w[kMany];
+    float* y[kMany];
+    int t0[kMany + 1];
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int t = int(it.get_global_id(0));
+        if (t >= t0[count]) return;
+        int m = 0;
+        while (t >= t0[m + 1]) ++m;
+        Q8Cols<NB, PB, 1, C>{w[m], x, y[m], t0[m + 1] - t0[m]}.rows(t - t0[m]);
     }
 };
 template <int NB, int PB, int ROWS> void q8_launch(sycl::queue& q, Q8Args a, const int* n_out) {
@@ -600,7 +617,7 @@ template <int TY, int PB, int ROWS, int C = 1> struct KKernel {
     }
 };
 // Several matrices of one type and one input in a launch: a thread's rows are one matrix's.
-template <int TY, int PB, int ROWS> struct KMany {
+template <int TY, int PB, int ROWS, int C = 1> struct KMany {
     int nb, count;
     const int* x;
     const uint8_t* w[kMany];
@@ -612,7 +629,7 @@ template <int TY, int PB, int ROWS> struct KMany {
         int m = 0;
         while (t >= t0[m + 1]) ++m;
         const int r0 = (t - t0[m]) * ROWS;
-        KKernel<TY, PB, ROWS>{KProduct{}, nb, 0}.rows(w[m] + size_t(r0) * nb * KFmt<TY>::BYTES, x, y[m] + r0);
+        KKernel<TY, PB, ROWS, C>{KProduct{}, nb, t0[m + 1] - t0[m]}.rows(w[m] + size_t(r0) * nb * KFmt<TY>::BYTES, x, y[m] + r0);
     }
 };
 template <int TY, int PB, int ROWS, int C = 1> void k_launch(sycl::queue& q, const KProduct& p, int n_in, int n_out) {
@@ -844,14 +861,27 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
 #undef Q8_CASE
 }
 
-bool q8_cols(sycl::queue& q, const void* w, const void* x, float* y, int n_in, int n_out, int cols) {
-    if (cols < 2 || cols > 4 || n_out < 4 || n_out % 4 || !aligned(w, 8) || !aligned(x, 8) || !aligned(y, 4) || !card_ok(q)) return false;
+bool q8_cols(sycl::queue& q, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols) {
+    if (cols < 2 || cols > 4 || count < 1 || count > kMany || !aligned(x, 8) || !card_ok(q)) return false;
+    int t0[kMany + 1] = {};
+    for (int i = 0; i < count; ++i) {
+        if (n_out[i] < 4 || n_out[i] % 4 || !aligned(w[i], 8) || !aligned(y[i], 4)) return false;
+        t0[i + 1] = t0[i] + n_out[i];
+    }
     // One row a thread, on an Arc Pro B70: 6144 x 2560 takes 32.1, 34.7 and 36.8 us with 2, 3 and 4 columns, with two
     // rows 34.0, 37.2 and 41.9 (mmvq.cpp's kernel 65.8 and 76.6 with 2 and 4)
-    const sycl::nd_range<1> nd(size_t(n_out + WG - 1) / WG * WG, WG);
+    const sycl::nd_range<1> nd(size_t(t0[count] + WG - 1) / WG * WG, WG);
     auto go = [&](auto nb, auto pb) {
         auto one = [&](auto c) {
-            const Q8Cols<decltype(nb)::value, decltype(pb)::value, 1, decltype(c)::value> k{static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(x), y, n_out};
+            constexpr int NB = decltype(nb)::value, PB = decltype(pb)::value, C = decltype(c)::value;
+            if (count > 1) {
+                Q8ColsMany<NB, PB, C> k{};
+                k.count = count, k.x = static_cast<const uint8_t*>(x);
+                for (int i = 0; i < count; ++i) k.w[i] = static_cast<const uint8_t*>(w[i]), k.y[i] = y[i], k.t0[i + 1] = t0[i + 1];
+                q.parallel_for(nd, [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+                return;
+            }
+            const Q8Cols<NB, PB, 1, C> k{static_cast<const uint8_t*>(w[0]), static_cast<const uint8_t*>(x), y[0], n_out[0]};
             q.parallel_for(nd, [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
         };
         if (cols == 2) one(std::integral_constant<int, 2>{});
@@ -912,8 +942,9 @@ bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out) {
         k_launch<decltype(t)::value, decltype(pb)::value, decltype(rows)::value>(q, p, n_in, n_out);
     });
 }
-bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in) {
+bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols) {
     if (count < 1 || count > kMany) return false;
+    if (cols > 1) return ty == 8 ? q8_cols(q, w, x, y, n_out, count, n_in, cols) : k_cols(q, ty, w, x, y, n_out, count, n_in, cols);
     if (ty == 8) {
         const void* xs[kMany];
         for (int i = 0; i < count; ++i) xs[i] = x;
@@ -934,22 +965,34 @@ bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* 
     });
 }
 
-bool k_cols(sycl::queue& q, int ty, const void* w, const void* x, float* y, int n_in, int n_out, int cols) {
-    if (cols < 2 || cols > 4 || n_in % 512 || n_out < 4 || n_out % 4 || !card_ok(q)) return false;
-    if (!aligned(w, 8) || !aligned(x, 4) || !aligned(y, 4)) return false;
+bool k_cols(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols) {
+    if (cols < 2 || cols > 4 || count < 1 || count > kMany || n_in % 512 || !aligned(x, 4) || !card_ok(q)) return false;
+    int all = 0;
+    for (int i = 0; i < count; ++i) {
+        if (n_out[i] < 4 || n_out[i] % 4 || !aligned(w[i], 8) || !aligned(y[i], 4)) return false;
+        all += n_out[i];
+    }
     KProduct p;
-    p.w = w, p.x = x, p.y = y;
+    p.w = w[0], p.x = x, p.y = y[0];
     // Rows a thread, on an Arc Pro B70 with 4 columns, 1 and 2 rows (mmvq.cpp's kernel): Q6_K 2560 x 128000 583, 504 us
     // (966); Q3_K 6144 x 2560 36.8, 27.0 (57.8); Q2_K 2560 x 6144 25.1, 23.5 (26.2), but 2560 x 512 6.6, 9.3 (6.5)
     auto go = [&](auto t) {
         constexpr int TY = decltype(t)::value;
         auto r = [&](auto rows) {
             constexpr int ROWS = decltype(rows)::value;
-            if (cols == 2) k_launch<TY, 2, ROWS, 2>(q, p, n_in, n_out);
-            else if (cols == 3) k_launch<TY, 2, ROWS, 3>(q, p, n_in, n_out);
-            else k_launch<TY, 2, ROWS, 4>(q, p, n_in, n_out);
+            auto one = [&](auto c) {
+                constexpr int C = decltype(c)::value;
+                if (count == 1) return k_launch<TY, 2, ROWS, C>(q, p, n_in, n_out[0]);
+                KMany<TY, 2, ROWS, C> k{};
+                k.nb = n_in / 256, k.count = count, k.x = static_cast<const int*>(x);
+                for (int i = 0; i < count; ++i) k.w[i] = static_cast<const uint8_t*>(w[i]), k.y[i] = y[i], k.t0[i + 1] = k.t0[i] + n_out[i] / ROWS;
+                q.parallel_for(sycl::nd_range<1>(size_t(k.t0[count] + WG - 1) / WG * WG, WG), [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+            };
+            if (cols == 2) one(std::integral_constant<int, 2>{});
+            else if (cols == 3) one(std::integral_constant<int, 3>{});
+            else one(std::integral_constant<int, 4>{});
         };
-        if (n_out <= 1024) r(std::integral_constant<int, 1>{});
+        if (all <= 1024) r(std::integral_constant<int, 1>{});
         else r(std::integral_constant<int, 2>{});
     };
     if (ty == 10) go(std::integral_constant<int, 10>{});

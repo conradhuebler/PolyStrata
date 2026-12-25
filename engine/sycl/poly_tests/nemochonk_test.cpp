@@ -229,6 +229,32 @@ void gdp() {
         nc::gdp_gate_norm_q8(oa.p, dg.p, dn.p, ya.p, qa.p, 1, H, V2, 1e-6f, nullptr);
         same("gdp_recurrence_gate_q8 runs", nc::gdp_recurrence_gate_q8(dq.p, dk.p, dv.p, dal.p, dbe.p, ddt.p, da.p, sb.p, dg.p, dn.p, yb.p, qb.p, H, D, V2, R, 1e-6f, nullptr));
         same("gdp_recurrence_gate_q8 bits", ya.host() == yb.host() && sa.host() == sb.host() && qa.host() == qb.host());
+        const std::mt19937 before = rng;   // the checks after this one keep their numbers
+        for (int T : {2, 3, 4}) for (unsigned snaps : {0u, (1u << T) - 1u, 1u}) {   // a window's tokens, with the states after them
+            const size_t vch = size_t(R) * H * V2, ch = size_t(H + R * H) * D + vch, qch = size_t(H) * D, kch = size_t(R) * H * D, gs = size_t(H) * V2 * D;
+            Dv<float> xq_(rnd(qch * T)), xk(rnd(kch * T)), xv(rnd(vch * T)), cw(rnd(ch * 4, 0.3f)), c1(rnd(ch * 3)), c2(c1.host()), oa1(ch * T), ob1(ch * T);
+            Dv<float> n1(std::vector<float>(ch * 3 * T, 7.0f)), n2(std::vector<float>(ch * 3 * T, 7.0f));
+            float* const sn1 = snaps ? n1.p : nullptr;
+            float* const sn2 = snaps ? n2.p : nullptr;
+            const size_t st3 = ch * 3;
+            strata::poly::conv4_silu(xq_.p, c1.p, cw.p, oa1.p, int(qch), T, nullptr, sn1, st3, snaps);
+            strata::poly::conv4_silu(xk.p, c1.p + 3 * qch, cw.p + 4 * qch, oa1.p + T * qch, int(kch), T, nullptr, sn1 ? sn1 + 3 * qch : nullptr, st3, snaps);
+            strata::poly::conv4_silu(xv.p, c1.p + 3 * (qch + kch), cw.p + 4 * (qch + kch), oa1.p + T * (qch + kch), int(vch), T, nullptr, sn1 ? sn1 + 3 * (qch + kch) : nullptr, st3, snaps);
+            nc::l2_norm_rows(oa1.p, T * H, D, 1e-6f, 0.5f, nullptr);
+            nc::l2_norm_rows(oa1.p + T * qch, T * R * H, D, 1e-6f, 1.0f, nullptr);
+            nc::gdp_conv3_norm_decode(xq_.p, xk.p, xv.p, c2.p, cw.p, ob1.p, H, R * H, D, int(vch), 1e-6f, 0.5f, 1.0f, nullptr, T, sn2, st3, snaps);
+            const std::string what = std::to_string(T) + " tokens, snapshots " + std::to_string(snaps);
+            same(("gdp_conv3_norm_decode bits, " + what).c_str(), oa1.host() == ob1.host() && c1.host() == c2.host() && n1.host() == n2.host());
+            Dv<float> al2(rnd(size_t(H) * T)), be2(rnd(size_t(R) * H * T)), g2(rnd(size_t(H) * V2 * T)), s1(s0), s2(s0), o2(size_t(H) * V2 * T), y1(size_t(H) * V2 * T), y2(size_t(H) * V2 * T);
+            Dv<float> m1(std::vector<float>(gs * T, 7.0f)), m2(std::vector<float>(gs * T, 7.0f));
+            Dv<uint8_t> q1(size_t(H) * V2 * T / 32 * 36), q2(size_t(H) * V2 * T / 32 * 36);
+            const float *qn = oa1.p, *kn = oa1.p + T * qch, *vn = oa1.p + T * (qch + kch);
+            nc::gdp_recurrence(qn, kn, vn, al2.p, be2.p, ddt.p, da.p, s1.p, o2.p, T, H, D, V2, R, 0, nullptr, snaps ? m1.p : nullptr, gs, snaps);
+            nc::gdp_gate_norm_q8(o2.p, g2.p, dn.p, y1.p, q1.p, T, H, V2, 1e-6f, nullptr);
+            const bool ran = nc::gdp_recurrence_gate_q8(qn, kn, vn, al2.p, be2.p, ddt.p, da.p, s2.p, g2.p, dn.p, y2.p, q2.p, H, D, V2, R, 1e-6f, nullptr, T, snaps ? m2.p : nullptr, gs, snaps);
+            same(("gdp_recurrence_gate_q8 bits, " + what).c_str(), ran && y1.host() == y2.host() && s1.host() == s2.host() && q1.host() == q2.host() && m1.host() == m2.host());
+        }
+        rng = before;
     }
 }
 
@@ -464,6 +490,17 @@ void xe2_bits() {
             Dv<float> xc(rnd(size_t(in) * c)), a(size_t(out) * c), b(size_t(out) * c);
             Dv<uint8_t> qc(size_t(in) / 32 * 36 * c);
             native_quantize_q8_1(xc.p, qc.p, in, c, nullptr);
+            {   // the matrix's rows as three matrices in a launch
+                const int o[3] = {out / 8 * 4, 4, out - out / 8 * 4 - 4};
+                Dv<float> ym(size_t(out) * c), yo(size_t(out) * c);
+                const void* ws[3];
+                float *y1[3], *y2[3];
+                for (int m = 0, at = 0; m < 3; at += o[m++]) ws[m] = w.p + size_t(at) * (in / 32), y1[m] = ym.p + size_t(at) * c, y2[m] = yo.p + size_t(at) * c;
+                const bool took = native_mmvq_same_x(8, ws, qc.p, y1, o, 3, in, nullptr, c);
+                for (int m = 0; m < 3; ++m) native_mmvq(8, ws[m], qc.p, y2[m], in, o[m], c, nullptr);
+                const auto h1 = ym.host(), h2 = yo.host();
+                same(("  three matrices in a launch, " + std::to_string(c) + " columns").c_str(), took && std::memcmp(h1.data(), h2.data(), h1.size() * 4) == 0);
+            }
             native_mmvq(8, w.p, qc.p, a.p, in, out, c, nullptr);
             for (int j = 0; j < c; ++j) native_mmvq(8, w.p, qc.p + size_t(in) / 32 * 36 * j, b.p + size_t(out) * j, in, out, 1, nullptr);
             const auto ha = a.host(), hb = b.host();
@@ -501,6 +538,16 @@ void xe2_bits() {
             Dv<float> a(std::vector<float>(all, 7.0f)), b(std::vector<float>(all, 7.0f));
             size_t at = 0;
             for (int m = 0; m < 4; at += size_t(o[m++] + gap)) ws[m] = w.p + step * m, ya[m] = a.p + at, yb[m] = b.p + at;
+            if (k.ty != 13) for (int c : {2, 3, 4}) {   // and a window's columns
+                Dv<float> ac(std::vector<float>(all * c, 7.0f)), bc(std::vector<float>(all * c, 7.0f));
+                float *yc[4], *yd[4];
+                size_t to = 0;
+                for (int m = 0; m < 4; to += size_t(o[m++] + gap) * c) yc[m] = ac.p + to, yd[m] = bc.p + to;
+                const bool t = native_mmvq_same_x(k.ty, ws, xq.p, yc, o, 4, k.in, nullptr, c);
+                for (int m = 0; m < 4; ++m) native_mmvq(k.ty, ws[m], xq.p, yd[m], k.in, o[m], c, nullptr);
+                const auto hc = ac.host(), hd = bc.host();
+                same(("  four matrices in a launch, " + std::to_string(c) + " columns").c_str(), t && std::memcmp(hc.data(), hd.data(), hc.size() * 4) == 0);
+            }
             const bool took = native_mmvq_same_x(k.ty, ws, xq.p, ya, o, 4, k.in, nullptr);
             for (int m = 0; m < 4; ++m) native_mmvq(k.ty, ws[m], xq.p, yb[m], k.in, o[m], 1, nullptr);
             const auto ha = a.host(), hb = b.host();

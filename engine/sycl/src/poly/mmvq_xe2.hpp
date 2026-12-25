@@ -14,7 +14,7 @@ bool& on();
 bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, const int* n_out, int count,
              int n_in);
 /// Y = W X for one Q8_0 matrix and 2 to 4 columns, back to back in x and y: a column's bits are q8_many()'s.
-bool q8_cols(sycl::queue& q, const void* w, const void* x, float* y, int n_in, int n_out, int cols);
+bool q8_cols(sycl::queue& q, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols);
 /// y[i] = W[i] x[i] for `count` MXFP4 matrices of one shape, 768 or 4096 inputs.
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
@@ -35,11 +35,11 @@ struct KProduct {
 };
 bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out);
 /// y[i] = W[i] x for up to 8 matrices of one type (q8_many()'s or k_product()'s) in one launch, the bits of each alone.
-bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in);
+bool same_x(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols = 1);
 
 /// Y = W X for one Q2_K, Q3_K or Q6_K matrix and 2 to 4 columns, back to back in x and y: a column's bits are
 /// k_product()'s.
-bool k_cols(sycl::queue& q, int ty, const void* w, const void* x, float* y, int n_in, int n_out, int cols);
+bool k_cols(sycl::queue& q, int ty, const void* const* w, const void* x, float* const* y, const int* n_out, int count, int n_in, int cols);
 
 /// RMS norms of rows of 2560 (Kolibri 1) or 2048 values (Ornith), a launch for a chain of them; null pointers leave a step out:
 /// v = x, or with experts acc + sum of wts[k] x[k] over `used` rows; with w1, v = r + norm(v) w1, stored to r; experts

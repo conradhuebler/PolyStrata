@@ -912,7 +912,7 @@ void Qwen35::gdn(Block& B, int n) {
     {
         SameX same(*this);
 #if defined(STRATA_GPU_SYCL)
-        if (n == 1 && xq_) lin_same_x({{&B.wqkv, proj_}, {&B.wz, z_}, {&B.alpha, alpha_}, {&B.beta, beta_}}, xn_, n, xq_);
+        if (n <= 4 && xq_) lin_same_x({{&B.wqkv, proj_}, {&B.wz, z_}, {&B.alpha, alpha_}, {&B.beta, beta_}}, xn_, n, xq_);
         else
 #endif
         {
@@ -1071,7 +1071,7 @@ const int32_t* Qwen35::turns(int64_t pos, int n, int64_t* first) {
 // turned by the position, and its value.  xn_ and xq_ hold the layer's input.
 bool Qwen35::attn_project(Block& B, int n) {
 #if defined(STRATA_GPU_SYCL)
-    if (n == 1 && xq_) {
+    if (n <= 4 && xq_) {
         lin_same_x({{&B.wq, qg_}, {&B.wk, kraw_}, {&B.wv, v_}}, xn_, n, xq_);
         return true;
     }

@@ -2185,8 +2185,9 @@ protected:
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
 #if defined(STRATA_GPU_SYCL)
     struct LinOut { const Dev* w; float* y; };
-    /// lin() of up to 8 matrices with one input, quantized at xq: one token's of one type and width are one launch.
+    /// lin() of up to 8 matrices with one input, quantized at xq: up to 4 tokens' of one type and width are one launch.
     void lin_same_x(std::initializer_list<LinOut> outs, const float* x, int n, const void* xq);
+    unsigned lin_together(std::initializer_list<LinOut> outs, int n, const void* xq);   ///< those launched, a bit each
 #endif
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,

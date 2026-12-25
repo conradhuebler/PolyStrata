@@ -1088,12 +1088,17 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_}, {&B.beta, gdp_beta_},
     };
     if (!(n == 1 && decode_q8_many(n_embd_, proj, 6, xq_, st_))) {
+#if defined(STRATA_GPU_SYCL)
+        lin_same_x({{&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_}, {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_},
+                    {&B.beta, gdp_beta_}}, xn_, n, xq_);
+#else
         lin(B.wq, xn_, gdp_q_, n, xq_);
         lin(B.wk, xn_, gdp_k_, n, xq_);
         lin(B.wv, xn_, gdp_v_, n, xq_);
         lin(B.wg, xn_, gdp_gate_, n, xq_);
         lin(B.alpha, xn_, gdp_alpha_, n, xq_);
         lin(B.beta, xn_, gdp_beta_, n, xq_);
+#endif
     }
     mark(5);
 
@@ -1130,14 +1135,18 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         return;
     }
 #if defined(STRATA_GPU_SYCL)
-    if (n == 1 && !snap_bits_ && fused_dec()) {
+    if (n <= 4 && fused_dec()) {
+        // several tokens' output is rounded where lin() would round it: xq_hid_ is one token's
+        void* const out_xq = n == 1 ? xq_hid_ : (void*) q8_;
         nemochonk::gdp_conv3_norm_decode(gdp_q_, gdp_k_, gdp_v_, B.conv_state, conv_w, qc, (int) h, (int) (r * h), (int) d,
-                                         (int) v_channels, 1e-6f, 1.0f / sqrtf((float) d), 1.0f, st_);
+                                         (int) v_channels, 1e-6f, 1.0f / sqrtf((float) d), 1.0f, st_, n,
+                                         snap_bits_ ? snap_at_ + (B.conv_state - state_) : nullptr, snap_stride_, snap_bits_);
         mark(6);
         if (nemochonk::gdp_recurrence_gate_q8(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
-                                              gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, (int) h, (int) d, (int) v,
-                                              (int) r, rms_eps_, st_)) {
-            lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
+                                              gdp_gate_, fp(B.ssm_norm), gdp_out_, out_xq, (int) h, (int) d, (int) v,
+                                              (int) r, rms_eps_, st_, n, snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr,
+                                              snap_stride_, snap_bits_)) {
+            lin(B.wo, gdp_out_, ao_, n, out_xq);
             mark(8);
             return;
         }
@@ -1355,18 +1364,26 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     };
     const bool attn_batched = n == 1 && decode_q8_many(n_embd_, attn_proj, 5, xq_, st_);
     if (!attn_batched) {
+#if defined(STRATA_GPU_SYCL)
+        lin_same_x({{&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_}}, xn_, n, xq_);
+#else
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+#endif
         store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
         store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
 
         // Indexer keys (LayerNorm with bias) and queries.
+#if !defined(STRATA_GPU_SYCL)
         lin(B.idx_k, xn_, h_, n, xq_);
+#endif
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
         layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
         lin(B.idx_q_b, fo_, idx_q_, n);
+#if !defined(STRATA_GPU_SYCL)
         lin(B.idx_proj, xn_, idx_w_, n, xq_);
+#endif
     } else {
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, 1, idx_norm_eps_, st_);
         nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos, st_);
@@ -1778,8 +1795,16 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
     // Shared expert: ungated squared-ReLU, reads the post-mixer normed input (xn_).
     const double sh0 = pmode ? nemo_now_ms() : 0.0;
     lin(L.sh_up, xn_, h_, n, xq_);
-    nemochonk::sqrelu_clamp(h_, h_, n * n_ff_shexp_, 16.0f, st_);
-    lin(L.sh_down, h_, fo_, n);
+#if defined(STRATA_GPU_SYCL)
+    if (n <= 4 && fused_dec() && n_ff_shexp_ % 32 == 0 && !float_matrix(L.sh_down.type)) {
+        nemochonk::sqrelu_q8_1(h_, q8_, n * n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, n, q8_);
+    } else
+#endif
+    {
+        nemochonk::sqrelu_clamp(h_, h_, n * n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, n);
+    }
     if (pmode) {
         if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
         nemo_prof_add(14, nemo_now_ms() - sh0);
