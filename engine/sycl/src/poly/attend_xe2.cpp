@@ -23,7 +23,7 @@ namespace es = sycl::ext::intel::esimd;
 using es::simd;
 using sycl::half;
 #define XE_AI __attribute__((always_inline))
-constexpr int DIM = 128, WG = 16, CHUNK = 32, TILE = 4, MAX_RUNS = 256;
+constexpr int WG = 16, CHUNK = 32, MAX_RUNS = 256;
 
 template <class F, int... I> XE_AI inline void unroll_(F&& f, std::integer_sequence<int, I...>) {
     (f(std::integral_constant<int, I>{}), ...);
@@ -40,21 +40,31 @@ XE_AI inline float sum16(simd<float, 16> v) {
     simd<float, 2> v2 = v4.select<2, 1>(0) + v4.select<2, 1>(2);
     return float(v2[0]) + float(v2[1]);
 }
+// DIM values, 128 at a time: the longest block a load or store takes
+template <int DIM, class T> XE_AI inline simd<T, DIM> load_row(const T* p) {
+    simd<T, DIM> v;
+    unroll<DIM / 128>([&](auto i) XE_AI {
+        constexpr int at = 128 * decltype(i)::value;
+        v.template select<128, 1>(at) = es::block_load<T, 128>(p + at, es::properties{es::alignment<8>});
+    });
+    return v;
+}
 // the sums of TILE rows of 16, halves added as sum16() adds them
-XE_AI inline simd<float, TILE> sums(simd<float, 16 * TILE> v) {
-    simd<float, 8 * TILE> a = v.replicate_vs_w_hs<TILE, 16, 8, 1>(0) + v.replicate_vs_w_hs<TILE, 16, 8, 1>(8);
-    simd<float, 4 * TILE> b = a.replicate_vs_w_hs<TILE, 8, 4, 1>(0) + a.replicate_vs_w_hs<TILE, 8, 4, 1>(4);
-    simd<float, 2 * TILE> c = b.replicate_vs_w_hs<TILE, 4, 2, 1>(0) + b.replicate_vs_w_hs<TILE, 4, 2, 1>(2);
-    return c.select<TILE, 2>(0) + c.select<TILE, 2>(1);
+template <int TILE> XE_AI inline simd<float, TILE> sums(simd<float, 16 * TILE> v) {
+    simd<float, 8 * TILE> a = v.template replicate_vs_w_hs<TILE, 16, 8, 1>(0) + v.template replicate_vs_w_hs<TILE, 16, 8, 1>(8);
+    simd<float, 4 * TILE> b = a.template replicate_vs_w_hs<TILE, 8, 4, 1>(0) + a.template replicate_vs_w_hs<TILE, 8, 4, 1>(4);
+    simd<float, 2 * TILE> c = b.template replicate_vs_w_hs<TILE, 4, 2, 1>(0) + b.template replicate_vs_w_hs<TILE, 4, 2, 1>(2);
+    return c.template select<TILE, 2>(0) + c.template select<TILE, 2>(1);
 }
 template <int N> XE_AI inline simd<float, N> fmadd(simd<float, N> a, simd<float, N> b, simd<float, N> c) {
     return sycl::ext::intel::experimental::esimd::fma(a, b, c);
 }
 
 // The keys a run of a row that attends n keys: short runs keep a small attention quick, long ones the merging of a long
-// one.  A row's own keys choose, so its bits do not depend on the call around it.
-XE_AI inline int span_of(int n) {
-    if (n <= 1024) return CHUNK;
+// one.  A row's own keys choose, so its bits do not depend on the call around it.  Heads of 256 values take 64 at least:
+// with 32 the runs of a call that brings no more room than attend()'s contract asks for would not always fit.
+XE_AI inline int span_of(int n, int dim) {
+    if (n <= 1024 && dim <= 128) return CHUNK;
     int span = 2 * CHUNK;
     while ((n - 1) / span >= MAX_RUNS) span *= 2;
     return span;
@@ -68,30 +78,32 @@ struct Args {
     int first, rows, all, n_head, kv_heads, window, ring, splits;
     float scale;
     bool whole;
-    float *meta, *vals;   // a run's maximum and sum; its 128 values
+    float *meta, *vals;   // a run's maximum and sum; its values
     float* out;
 };
 
 struct Row {   // the keys lo .. hi of row t; 32 bits: the card emulates 64-bit division and multiplication
     int lo, hi, span;
-    XE_AI Row(const Args& a, int t) {
+    XE_AI Row(const Args& a, int t, int dim) {
         int base = int(a.pos);
         if (a.at) base = int(simd<int64_t, 1>(es::block_load<int64_t, 1>(reinterpret_cast<const int64_t*>(a.at)))[0]);
         const int p = base + a.first + t;
         hi = a.whole ? base + a.all - 1 : p;
         lo = a.window > 0 && p >= a.window ? p - a.window + 1 : 0;
-        span = span_of(hi - lo + 1);
+        span = span_of(hi - lo + 1, dim);
     }
 };
 
-template <int H> struct Runs {
+// H heads of DIM values and TILE keys at a time: 128 registers hold them
+template <int DIM, int H> struct Runs {
+    static constexpr int TILE = 512 / DIM;
     Args a;
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
         const int id = int(it.get_global_id(0)), groups = a.n_head / H;
         if (id >= a.rows * groups * a.splits) return;
         const int run = id % a.splits, hg = id / a.splits % groups, t = id / a.splits / groups;
         const int h0 = hg * H, g = h0 / (a.n_head / a.kv_heads);
-        const Row w(a, t);
+        const Row w(a, t, DIM);
         const int b0 = (w.lo / w.span + run) * w.span, end = b0 + w.span - 1;
         const int r0 = w.lo > b0 ? w.lo : b0, r1 = w.hi < end ? w.hi : end;
         constexpr float ninf = -std::numeric_limits<float>::infinity();
@@ -101,7 +113,7 @@ template <int H> struct Runs {
         if (r0 <= r1) {
             simd<float, DIM> qv[H];
             unroll<H>([&](auto h) XE_AI {
-                qv[h] = es::block_load<float, DIM>(a.q + (size_t(t) * a.n_head + h0 + h) * DIM, es::properties{es::alignment<8>});
+                qv[h] = load_row<DIM>(a.q + (size_t(t) * a.n_head + h0 + h) * DIM);
             });
             const int row_b = a.kv_heads * DIM * 2, col_b = g * DIM * 2, slot0 = a.ring > 0 ? r0 % a.ring : r0;
             const simd<int, TILE> iota(0, 1);
@@ -117,7 +129,7 @@ template <int H> struct Runs {
             const auto *kb = reinterpret_cast<const char*>(a.kc), *vb = reinterpret_cast<const char*>(a.vc);
             const auto load = [&](const char* from, const simd<int, TILE>& off, simd<half, DIM * TILE>& to) XE_AI {
                 unroll<TILE>([&](auto k) XE_AI {
-                    to.template select<DIM, 1>(DIM * k) = es::block_load<half, DIM>(reinterpret_cast<const half*>(from + unsigned(int(off[k]))), es::properties{es::alignment<8>});
+                    to.template select<DIM, 1>(DIM * k) = load_row<DIM>(reinterpret_cast<const half*>(from + unsigned(int(off[k]))));
                 });
             };
             for (int c0 = b0 + (r0 - b0) / CHUNK * CHUNK; c0 <= r1; c0 += CHUNK) {
@@ -126,8 +138,10 @@ template <int H> struct Runs {
                 for (int k0 = kf; k0 <= kl; k0 += TILE) {
                     const simd<int, TILE> off = places(k0, none);
                     unroll<TILE>([&](auto k) XE_AI {
-                        fetch<64>(kb + unsigned(int(off[k])));
-                        fetch<64>(vb + unsigned(int(off[k])));
+                        unroll<DIM / 128>([&](auto i) XE_AI {
+                            fetch<64>(kb + unsigned(int(off[k])) + 256 * i);
+                            fetch<64>(vb + unsigned(int(off[k])) + 256 * i);
+                        });
                     });
                 }
                 simd<float, H * CHUNK> s = ninf;
@@ -149,7 +163,7 @@ template <int H> struct Runs {
                         });
                     });
                     unroll<H>([&](auto h) XE_AI {
-                        simd<float, TILE> v = sums(d[h]) * a.scale;
+                        simd<float, TILE> v = sums<TILE>(d[h]) * a.scale;
                         v.merge(simd<float, TILE>(ninf), none);
                         s.template select<TILE, 1>(h * CHUNK + (k0 - c0)) = v;
                     });
@@ -183,13 +197,16 @@ template <int H> struct Runs {
             simd<float, 2> ml;
             ml[0] = m[h], ml[1] = l[h];
             es::block_store<float, 2>(a.meta + 2 * at, ml, es::properties{es::alignment<4>});
-            es::block_store<float, DIM>(a.vals + DIM * at, acc[h], es::properties{es::alignment<8>});
+            unroll<DIM / 128>([&](auto i) XE_AI {
+                constexpr int o = 128 * decltype(i)::value;
+                es::block_store<float, 128>(a.vals + DIM * at + o, simd<float, 128>(acc[h].template select<128, 1>(o)), es::properties{es::alignment<8>});
+            });
         });
     }
 };
 
 // a head's runs merged, 64 values a thread
-struct Join {
+template <int DIM> struct Join {
     static constexpr int N = 64, R = 8;
     Args a;
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
@@ -199,7 +216,7 @@ struct Join {
         const float* meta = a.meta + size_t(2) * th * a.splits;
         const float* vals = a.vals + size_t(DIM) * th * a.splits + part;
         constexpr float ninf = -std::numeric_limits<float>::infinity();
-        const Row w(a, th / a.n_head);
+        const Row w(a, th / a.n_head, DIM);
         const int runs = w.hi / w.span - w.lo / w.span + 1, used = runs < a.splits ? runs : a.splits;
         const simd<int, R> iota(0, 1);
         const auto metas = [&](int r, simd<float, R>& m, simd<float, R>& l) XE_AI {   // runs r .. r + R - 1
@@ -235,11 +252,11 @@ struct Join {
     }
 };
 
-template <int H> void launch(sycl::queue& q, const Args& a) {
+template <int DIM, int H> void launch(sycl::queue& q, const Args& a) {
     const auto range = [](size_t n) { return sycl::nd_range<1>((n + WG - 1) / WG * WG, WG); };
 
-    q.parallel_for(range(size_t(a.rows) * (a.n_head / H) * a.splits), [k = Runs<H>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
-    q.parallel_for(range(size_t(a.rows) * a.n_head * (DIM / Join::N)), [k = Join{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    q.parallel_for(range(size_t(a.rows) * (a.n_head / H) * a.splits), [k = Runs<DIM, H>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    q.parallel_for(range(size_t(a.rows) * a.n_head * (DIM / Join<DIM>::N)), [k = Join<DIM>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
 }
 bool aligned(const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; }
 }  // namespace
@@ -252,10 +269,10 @@ bool& attend_on() {
     return v;
 }
 
-bool attend128(sycl::queue& q, const float* query, const uint16_t* kc, const uint16_t* vc, long long pos, int rows,
+bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, const uint16_t* vc, long long pos, int rows,
                float* score, size_t cap, float* out, int n_head, int kv_heads, float scale, int window, int ring,
                bool whole, const long long* at, long long keys) {
-    if (!attend_on() || !score || rows < 1 || keys < 1 || n_head % kv_heads) return false;
+    if ((dim != 128 && dim != 256) || !attend_on() || !score || rows < 1 || keys < 1 || n_head % kv_heads) return false;
     const int per = n_head / kv_heads;
     if (!aligned(query, 8) || !aligned(kc, 8) || !aligned(vc, 8) || !aligned(score, 8) || !aligned(out, 4)) return false;
     if (xe::detect_intel_gen(q.get_device()) != xe_caps::IntelGpuGen::Battlemage) return false;
@@ -263,13 +280,13 @@ bool attend128(sycl::queue& q, const float* query, const uint16_t* kc, const uin
     Args a{};
     // the most runs a row of up to n keys has; one more where a window may begin inside a run
     const int n = int(window > 0 ? std::min<long long>(window, keys) : keys), slide = window > 0 && (at || pos + rows > window);
-    if (ring > 0 && ring < span_of(n)) return false;
+    if (ring > 0 && ring < span_of(n, dim)) return false;
     a.splits = 0;
     for (int m = std::min(n, 1024);; m = std::min<long long>(n, 2LL * m)) {
-        a.splits = std::max(a.splits, (m + span_of(m) - 1) / span_of(m) + slide);
+        a.splits = std::max(a.splits, (m + span_of(m, dim) - 1) / span_of(m, dim) + slide);
         if (m == n) break;
     }
-    const size_t row = size_t(n_head) * a.splits * (DIM + 2);
+    const size_t row = size_t(n_head) * a.splits * (dim + 2);
     if (cap < row + 32) return false;
     const int piece = int(std::min<size_t>(size_t(rows), (cap - 32) / row));
     a.kc = reinterpret_cast<const half*>(kc), a.vc = reinterpret_cast<const half*>(vc);
@@ -277,12 +294,15 @@ bool attend128(sycl::queue& q, const float* query, const uint16_t* kc, const uin
     a.window = window, a.ring = ring, a.scale = scale, a.whole = whole;
     for (int first = 0; first < rows; first += piece) {
         a.first = first, a.rows = std::min(piece, rows - first);
-        a.q = query + size_t(first) * n_head * DIM, a.out = out + size_t(first) * n_head * DIM;
-        a.vals = score, a.meta = score + size_t(a.rows) * n_head * a.splits * DIM;
-        if (per % 3 == 0) launch<3>(q, a);
-        else if (per % 4 == 0) launch<4>(q, a);
-        else if (per % 2 == 0) launch<2>(q, a);
-        else launch<1>(q, a);
+        a.q = query + size_t(first) * n_head * dim, a.out = out + size_t(first) * n_head * dim;
+        a.vals = score, a.meta = score + size_t(a.rows) * n_head * a.splits * dim;
+        if (dim == 256) {
+            if (per % 2 == 0) launch<256, 2>(q, a);
+            else launch<256, 1>(q, a);
+        } else if (per % 3 == 0) launch<128, 3>(q, a);
+        else if (per % 4 == 0) launch<128, 4>(q, a);
+        else if (per % 2 == 0) launch<128, 2>(q, a);
+        else launch<128, 1>(q, a);
     }
     return true;
 }

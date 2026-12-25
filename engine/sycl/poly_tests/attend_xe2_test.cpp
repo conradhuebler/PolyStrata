@@ -1,6 +1,6 @@
-// engine/sycl/poly_tests/attend_xe2_test.cpp - attend() for heads of 128 values over an fp16 cache on SYCL, the ESIMD
+// engine/sycl/poly_tests/attend_xe2_test.cpp - attend() for heads of 128 and 256 values over an fp16 cache on SYCL, the ESIMD
 // kernel (attend_xe2.cpp) and attend_kernel(), against the host in double precision: 48 heads in 4 groups (Kolibri 1)
-// and 32 in 8, contexts from one key to 9,000, a sliding window in a ring, the position from the card.  The ESIMD
+// and 32 in 8, 16 heads of 256 in 2 (Ornith), contexts from one key to 9,000, a sliding window in a ring, the position from the card.  The ESIMD
 // kernel's worst error may be 1e-4 and its RMS error twice attend_kernel()'s.  Then a call's rows against each alone and
 // a recording's room, bit for bit.  Other cards than Battlemage run attend_kernel() twice.
 #include "../src/poly/attend_xe2.hpp"
@@ -17,11 +17,12 @@ namespace strata::gpu { sycl::queue& sycl_queue(void*); }
 
 int main() {
     sycl::queue& q = strata::gpu::sycl_queue(nullptr);
-    const int dim = 128, keys = 9100, chunk = 8;
+    const int keys = 9100, chunk = 8;
     int bad = 0, checks = 0;
     std::mt19937 g(11);
     std::normal_distribution<float> nd;
-    for (const auto& [heads, kv] : {std::pair{48, 4}, std::pair{32, 8}}) {
+    struct Shape { int heads, kv, dim; };
+    for (const auto& [heads, kv, dim] : {Shape{48, 4, 128}, Shape{32, 8, 128}, Shape{16, 2, 256}}) {
         const size_t row_n = size_t(kv) * dim, hrow = size_t(heads) * dim;
         std::vector<uint16_t> k(row_n * keys), v(k.size());
         for (auto* c : {&k, &v})

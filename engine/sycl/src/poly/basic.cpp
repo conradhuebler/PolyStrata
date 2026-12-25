@@ -1563,8 +1563,8 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const long long keys = at ? room : (long long) pos + rows;
     const size_t cap = score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0;
     const long long p = (long long) pos;
-    if (dim == 128 && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
-        xe2::attend128(strata::sycl_dev::q(stream).q, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
+    if ((dim == 128 || dim == 256) && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
+        xe2::attend(strata::sycl_dev::q(stream).q, dim, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
                        ring, whole, at, keys))
         return;
     const auto span_of = [&](long long base, long long most) {
