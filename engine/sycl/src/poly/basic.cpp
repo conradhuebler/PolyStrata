@@ -1724,7 +1724,6 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
             int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window, int ring,
             bool whole, const long long* at, int room, size_t score_floats, Kvq8 kq8, Kvq8 vq8, const float* sinks,
             size_t part_floats, float* ml_out) {
-    (void) part_floats;
     if (rows <= 0) return;
     if (n_head % kv_heads) throw std::invalid_argument("attend: heads in whole groups");
     // The runs of keys lie at fixed places: run r of a call is keys r * span .. (r + 1) * span - 1, the span
@@ -1735,7 +1734,9 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     // `score` holds the partial results (its contract: chunk * n_head floats a key the call attends, or
     // score_floats); a call whose rows' runs do not fit at once goes in pieces of rows.
     const long long keys = at ? room : (long long) pos + rows;
-    const size_t cap = score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0;
+    // part_floats: all that score holds, where the caller says so.  With a window of 262,144 tokens the contract's room was
+    // 1 % short of xe2::attend()'s runs, and a short chat took the slow kernels.
+    const size_t cap = std::max(part_floats, score_floats ? score_floats : score ? size_t(std::max(chunk, 1)) * n_head * size_t(std::max(keys, 1LL)) : 0);
     const long long p = (long long) pos;
     if ((dim == 128 || dim == 256) && !kq8.codes && !vq8.codes && !sinks && !ml_out &&
         xe2::attend(strata::sycl_dev::q(stream).q, dim, q, kcache, vcache, p, rows, score, cap, out, n_head, kv_heads, scale, window,
