@@ -1570,21 +1570,37 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 // order, then the rows no pool has yet.  One block of IDX_SELECT a token.  The cut, the n_top-th highest key, comes
 // a byte at a time: each warp counts the next byte of the keys that agree with it so far.  Then a thread has a run
 // of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
+// The scans take SEL_B values a thread at a time, and with n_top = 2 IDX_SELECT chosen pools a bitonic sort puts them
+// in order; both give the same rows as the plain loops (bench: byte-identical on random, tied and all-equal scores).
+// a thread's loads in flight in the scans of idx_select_kernel: it reads this many values before it uses any
+constexpr int SEL_B = 16;
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
-                      int n_top, int kpool, long long pos) {
+                          int n_top, int kpool, long long pos) {
     extern __shared__ uint32_t chosen[];
     __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
     const long long at = pos + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
     const float* s = score + size_t(blockIdx.x) * score_stride;
     const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
+    const int bd = blockDim.x;
     uint32_t cut = 0, mask = 0;
-    int want = n_top;   // the cut's place among the keys that agree with it on mask
+    int want = n_top;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
         __syncwarp();
-        for (int i = threadIdx.x; i < n_pool; i += blockDim.x) {
+        int i = threadIdx.x;
+        for (; i + (SEL_B - 1) * bd < n_pool; i += SEL_B * bd) {
+            float v[SEL_B];
+#pragma unroll
+            for (int u = 0; u < SEL_B; ++u) v[u] = s[i + u * bd];
+#pragma unroll
+            for (int u = 0; u < SEL_B; ++u) {
+                const uint32_t k = idx_key(v[u]);
+                if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
+            }
+        }
+        for (; i < n_pool; i += bd) {
             const uint32_t k = idx_key(s[i]);
             if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
         }
@@ -1592,7 +1608,7 @@ __global__ void __launch_bounds__(IDX_SELECT)
         if (threadIdx.x < 256) {
             int t = 0;
             for (int k = 0; k < IDX_SELECT / WARP; ++k) t += hist[k][threadIdx.x];
-            hist[0][threadIdx.x] = t;   // a thread reads and writes its own column only
+            hist[0][threadIdx.x] = t;
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -1607,17 +1623,22 @@ __global__ void __launch_bounds__(IDX_SELECT)
         want -= pick[1];
         __syncthreads();
     }
-    // the pools above the cut, and of those on it the lowest, in the order of the pools
     const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
     const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
     int g = 0, e = 0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        g += k > cut;
-        e += k == cut;
+    {
+        int i = lo;
+        for (; i + SEL_B <= hi; i += SEL_B) {
+            float v[SEL_B];
+#pragma unroll
+            for (int u = 0; u < SEL_B; ++u) v[u] = s[i + u];
+#pragma unroll
+            for (int u = 0; u < SEL_B; ++u) { const uint32_t k = idx_key(v[u]); g += k > cut; e += k == cut; }
+        }
+        for (; i < hi; ++i) { const uint32_t k = idx_key(s[i]); g += k > cut; e += k == cut; }
     }
-    int g_all, e_all;   // above and on the cut in all the threads
-    const int g0 = block_before(g, part, &g_all);   // in the threads before this one
+    int g_all, e_all;
+    const int g0 = block_before(g, part, &g_all);
     int e0 = block_before(e, part, &e_all);
     const int need = n_top - g_all;
     int out = g0 + min(e0, need);
@@ -1629,13 +1650,38 @@ __global__ void __launch_bounds__(IDX_SELECT)
         }
     }
     __syncthreads();
-    // a chosen pool's place: behind those with a higher score and the lower pools with its own
-    for (int c = threadIdx.x; c < n_top; c += blockDim.x) {
-        const uint32_t mine = chosen[n_top + c];
-        int rank = 0;
-        for (int k = 0; k < n_top; ++k) rank += chosen[n_top + k] > mine || (chosen[n_top + k] == mine && k < c);
-        int32_t* row = sel + size_t(blockIdx.x) * sel_stride + size_t(rank) * kpool;
-        for (int j = 0; j < kpool; ++j) row[j] = int32_t(chosen[c]) * kpool + j;
+    // a chosen pool's place: behind those with a higher score and the lower pools with its own.  With a power of two
+    // n_top = 2 blockDim and all of them filled, a bitonic sort by (key down, pool up) gives the same places.
+    if (n_top == 2 * IDX_SELECT && bd == IDX_SELECT && n_pool >= n_top) {
+        uint64_t* v = reinterpret_cast<uint64_t*>(chosen);
+        const uint64_t a0 = (uint64_t(chosen[n_top + threadIdx.x]) << 32) | (0xffffffffu - chosen[threadIdx.x]);
+        const uint64_t a1 = (uint64_t(chosen[n_top + threadIdx.x + bd]) << 32) | (0xffffffffu - chosen[threadIdx.x + bd]);
+        __syncthreads();
+        v[threadIdx.x] = a0;
+        v[threadIdx.x + bd] = a1;
+        __syncthreads();
+        for (int size = 2; size <= n_top; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                const int i = 2 * threadIdx.x - (threadIdx.x & (stride - 1));   // the pair's lower element
+                const bool down = (i & size) == 0;                              // this run sorts high to low
+                const uint64_t x = v[i], y = v[i + stride];
+                if ((x < y) == down) { v[i] = y; v[i + stride] = x; }
+                __syncthreads();
+            }
+        }
+        for (int c = threadIdx.x; c < n_top; c += bd) {
+            const int pool = int(0xffffffffu - uint32_t(v[c] & 0xffffffffu));
+            int32_t* row = sel + size_t(blockIdx.x) * sel_stride + size_t(c) * kpool;
+            for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
+        }
+    } else {
+        for (int c = threadIdx.x; c < n_top; c += blockDim.x) {
+            const uint32_t mine = chosen[n_top + c];
+            int rank = 0;
+            for (int k = 0; k < n_top; ++k) rank += chosen[n_top + k] > mine || (chosen[n_top + k] == mine && k < c);
+            int32_t* row = sel + size_t(blockIdx.x) * sel_stride + size_t(rank) * kpool;
+            for (int j = 0; j < kpool; ++j) row[j] = int32_t(chosen[c]) * kpool + j;
+        }
     }
     if (threadIdx.x != 0) return;
     int32_t* tail = sel + size_t(blockIdx.x) * sel_stride + size_t(n_top) * kpool;
@@ -2535,14 +2581,48 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     const int n = attn_rows(p + blockIdx.y, window, last, &lo), own = int(lo - lo0);
     float* all = score + (size_t(blockIdx.y) * gridDim.x + blockIdx.x) * n_keys;
     float* row = all + own;   // the token's rows of the span
+    // The loops read B values before they use any, so a block has that many loads in flight (a decode
+    // over a long context runs only n_head blocks); each thread still takes its values in the same order, so the
+    // sums and every weight are bit-identical to a plain loop.
+    constexpr int B = 8;
+    const int bd = blockDim.x;
     float mx = -INFINITY;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, row[j]);
+    {
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) mx = fmaxf(mx, v[u]);
+        }
+        for (; j < n; j += bd) mx = fmaxf(mx, row[j]);
+    }
     mx = block_max(mx, part);
     if (sinks) mx = fmaxf(mx, sinks[blockIdx.x]);
     float sum = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        row[j] = mx == -INFINITY ? 0.0f : expf(row[j] - mx);
-        sum += row[j];
+    {
+        // With `wt` the exponentials are not kept: the weights pass below computes them again, the same values.
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) {
+                v[u] = mx == -INFINITY ? 0.0f : expf(v[u] - mx);
+                sum += v[u];
+            }
+            if (!wt) {
+#pragma unroll
+                for (int u = 0; u < B; ++u) row[j + u * bd] = v[u];
+            }
+        }
+        for (; j < n; j += bd) {
+            const float e = mx == -INFINITY ? 0.0f : expf(row[j] - mx);
+            if (!wt) row[j] = e;
+            sum += e;
+        }
     }
     sum = block_sum(sum, part);
     if (sinks) sum += expf(sinks[blockIdx.x] - mx);
@@ -2562,7 +2642,17 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     const int blocks = (tokens * per + VALUE_QUERIES - 1) / VALUE_QUERIES;
     float* o = wt + (size_t(h / per) * blocks + query / VALUE_QUERIES) * n_keys * VALUE_QUERIES + query % VALUE_QUERIES;
     for (int j = threadIdx.x; j < own; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) o[size_t(own + j) * VALUE_QUERIES] = row[j] * inv;
+    {
+        int j = threadIdx.x;
+        for (; j + (B - 1) * bd < n; j += B * bd) {
+            float v[B];
+#pragma unroll
+            for (int u = 0; u < B; ++u) v[u] = row[j + u * bd];
+#pragma unroll
+            for (int u = 0; u < B; ++u) o[size_t(own + j + u * bd) * VALUE_QUERIES] = (mx == -INFINITY ? 0.0f : expf(v[u] - mx)) * inv;
+        }
+        for (; j < n; j += bd) o[size_t(own + j) * VALUE_QUERIES] = (mx == -INFINITY ? 0.0f : expf(row[j] - mx)) * inv;
+    }
     for (int j = own + n + threadIdx.x; j < span; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
     // Zero trailing query-block padding lanes so attn_value_t_body's float4 loads never read uninitialized memory.
     if (query + 1 == tokens * per) {
