@@ -99,13 +99,19 @@ int main() {
             for (const float amp : {1.5f, 6.0f}) {
                 for (auto& x : qb) x = amp * nd(g);
                 q.memcpy(dqb, qb.data(), qb.size() * 4).wait();
-                for (const auto& [window, ring] : {std::pair{1000, 0}, std::pair{1000, 1100}, std::pair{513, 583}, std::pair{40, 110}})
+                for (const auto& [window, ring] : {std::pair{1000, 0}, std::pair{1000, 1100}, std::pair{513, 583}, std::pair{40, 110}, std::pair{1 << 30, 0}})   // the last: all keys
                     for (long long pos : {0LL, 5LL, 480LL, 999LL, 2500LL, 9000LL}) {
                         const bool ran = strata::poly::xe2::window_batch(q, dqb, dk, dv, dob, scale, dim, heads, kv, window, ring, pos, rows);
                         std::vector<float> o(qb.size());
                         q.memcpy(o.data(), dob, o.size() * 4).wait();
-                        double worst = 0;
-                        for (int t : {0, 1, 33, rows - 1})
+                        double worst = 0, alone[2] = {};   // and attend()'s two kernels' for the same tokens one at a time
+                        for (int t : {0, 1, 33, rows - 1}) {
+                            std::vector<float> a[2] = {std::vector<float>(hrow), std::vector<float>(hrow)};
+                            for (int esimd = 0; esimd < 2; ++esimd) {
+                                strata::poly::xe2::attend_on() = esimd;
+                                strata::poly::attend(dqb + t * hrow, dk, dv, pos + t, 1, score, chunk, dout, dim, heads, kv, scale, nullptr, window == 1 << 30 ? 0 : window, ring, false, nullptr, 0);
+                                q.memcpy(a[esimd].data(), dout, hrow * 4).wait();
+                            }
                             for (int h = 0; h < heads; h += 5) {
                                 const long long p = pos + t, lo = p >= window ? p - window + 1 : 0;
                                 const auto place = [&](long long key) { return size_t(ring ? key % ring : key) * row_n + size_t(h / (heads / kv)) * dim; };
@@ -122,11 +128,13 @@ int main() {
                                 for (int i = 0; i < dim; ++i) {
                                     const double e = std::fabs(y[i] - o[t * hrow + h * dim + i]);
                                     worst = e <= worst ? worst : e;
+                                    for (int k = 0; k < 2; ++k) alone[k] = std::max(alone[k], std::fabs(y[i] - a[k][h * dim + i]));
                                 }
                             }
+                        }
                         const bool ok = !ran || worst < 3e-5;
                         ++checks, bad += !ok;
-                        std::printf("a batch of %d, window %4d ring %4d, from %4lld, queries %.1f: worst %.1e %s\n", rows, window, ring, pos, amp, worst,
+                        std::printf("a batch of %d, window %4d ring %4d, from %4lld, queries %.1f: worst %.1e (alone %.1e, %.1e) %s\n", rows, window, ring, pos, amp, worst, alone[0], alone[1],
                                     !ran ? "not this card" : ok ? "ok" : "FAIL");
                     }
             }

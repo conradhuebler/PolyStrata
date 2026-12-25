@@ -315,6 +315,11 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
 // and weights go in as two halves each, the rounded value and the rest: with the first alone the outputs were off by up to
 // 5e-4, with both by 3e-6 as bie_attend()'s.  A running maximum a head as there.
 namespace {
+// The weights go in times WS: of a long context's many small ones (against the largest, 1) halves hold 2^-39 so, not 2^-24.
+constexpr float WS = 32768.0f;
+// The weights' sum in three steps: 16 keys', LN of those, all.  Added one by one to a sum near 1, thousands of weights below
+// its last bit were lost (9,000 keys: the outputs up to 3.5e-5 off, now 3e-6).
+constexpr int LN = 64;
 constexpr int BH = 12, BK = 16, BD = 128, BWG = 4;   // heads a KV head, keys at a time, values a head, threads a group
 template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a ring of `ring` rows (0: none), sel unused
     const float* q;
@@ -357,7 +362,7 @@ template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a 
             es::slm_block_store<int, 128>(lo_at + 512 * d, simd<int, 128>(qlo.template select<128, 1>(128 * d)), es::properties{es::alignment<16>});
         });
         constexpr float ninf = -std::numeric_limits<float>::infinity();
-        simd<float, 16> m = ninf, l = 0.0f;
+        simd<float, 16> m = ninf, l = 0.0f, l1 = 0.0f;
         simd<float, 8 * BD> o8 = 0.0f;   // 16 values by 16, heads 0 to 7
         simd<float, 4 * BD> o4 = 0.0f;   // and 8 to 11
         const simd<int, BK> iota(0, 1);
@@ -427,7 +432,7 @@ template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a 
             if (up.any()) {
                 simd<float, 16> keep = 1.0f;
                 keep.merge(es::exp(simd<float, 16>(m - mn)), up);
-                l *= keep;
+                l *= keep, l1 *= keep;
                 unroll<BD / 16>([&](auto d) XE_AI {
                     unroll<8>([&](auto h) XE_AI { o8.template select<16, 1>(128 * d + 16 * h) *= float(keep[h]); });
                     unroll<4>([&](auto h) XE_AI { o4.template select<16, 1>(64 * d + 16 * h) *= float(keep[8 + h]); });
@@ -435,14 +440,18 @@ template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a 
                 m = mn;
             }
             simd<half, BH * BK> w, wl;   // a head's 16 weights, and their rests
+            simd<float, 16> l0 = 0.0f;
             unroll<BK>([&](auto k) XE_AI {
                 simd<float, 16> e = es::exp(simd<float, 16>(s.template select<16, 1>(16 * k) - m));
-                l += e;
+                l0 += e;
+                e *= WS;
                 simd<half, 16> eh = e;
                 w.template select<BH, BK>(k) = eh.template select<BH, 1>(0);
                 eh = simd<float, 16>(e - simd<float, 16>(eh));
                 wl.template select<BH, BK>(k) = eh.template select<BH, 1>(0);
             });
+            l1 += l0;
+            if ((a0 / BK) % LN == LN - 1) l += l1, l1 = 0.0f;
             if (block) {
                 unroll<BD / 32>([&](auto e) XE_AI {
                     r.template select<512, 1>(512 * e) = es::load_2d<half, 16, 16, 2, false, true>(vc, sw, sh, sw, g * BD + 32 * e, y0, hints);
@@ -471,7 +480,8 @@ template <bool WIN> struct BatchKernel {   // WIN: the last `window` keys, in a 
                 o4.template select<64, 1>(64 * d) = xm::dpas<8, 4, float>(simd<float, 64>(o4.template select<64, 1>(64 * d)), b, simd<half, 64>(wl.template select<64, 1>(128)));
             });
         }
-        const simd<float, 16> inv = 1.0f / l;   // at least one key: the token's own
+        l += l1;
+        const simd<float, 16> inv = (1.0f / WS) / l;   // at least one key: the token's own
         unroll<BH>([&](auto h) XE_AI {
             simd<float, BD> v;
             unroll<BD / 16>([&](auto d) XE_AI {
@@ -553,7 +563,7 @@ template <int NK, bool ALL = false> struct SelKernel {   // NK keys between two 
             qlo.template select<W / 2, 16>(h) = qh.template bit_cast_view<int>();
         });
         constexpr float ninf = -std::numeric_limits<float>::infinity();
-        simd<float, 16> m = ninf, l = 0.0f;
+        simd<float, 16> m = ninf, l = 0.0f, l1 = 0.0f;
         simd<float, 16 * W> o = 0.0f;   // for each 16 of the values: the 16 heads' rows of 16
         const simd<int, 16> iota(0, 1);
         const half *kb = kc + size_t(g) * D + size_t(u) * W, *vb = vc + size_t(g) * D + size_t(u) * W;
@@ -637,7 +647,7 @@ template <int NK, bool ALL = false> struct SelKernel {   // NK keys between two 
             if (up.any()) {
                 simd<float, 16> keep = 1.0f;
                 keep.merge(es::exp(simd<float, 16>(m - mn)), up);
-                l *= keep;
+                l *= keep, l1 *= keep;
                 unroll<16>([&](auto h) XE_AI {
                     const float f = keep[h];
                     unroll<W / 16>([&](auto d) XE_AI { o.template select<16, 1>(256 * d + 16 * h) *= f; });
@@ -647,14 +657,17 @@ template <int NK, bool ALL = false> struct SelKernel {   // NK keys between two 
             const simd<float, 16> top = es::max<float>(m, simd<float, 16>(std::numeric_limits<float>::lowest()));   // no key so far: weights 0
             unroll<NB>([&](auto b) XE_AI {
                 simd<half, 256> w, wl;   // a head's 16 weights, and their rests
+                simd<float, 16> l0 = 0.0f;
                 unroll<16>([&](auto k) XE_AI {
-                    const simd<float, 16> e = es::exp(simd<float, 16>(s.template select<16, 1>(256 * b + 16 * k) - top));
-                    l += e;
+                    simd<float, 16> e = es::exp(simd<float, 16>(s.template select<16, 1>(256 * b + 16 * k) - top));
+                    l0 += e;
+                    e *= WS;
                     simd<half, 16> eh = e;
                     w.template select<16, 16>(k) = eh;
                     eh = simd<float, 16>(e - simd<float, 16>(eh));
                     wl.template select<16, 16>(k) = eh;
                 });
+                l1 += l0;
                 simd<half, 16 * W> r;
                 if constexpr (ALL)
                     unroll<W / 32>([&](auto e) XE_AI {
@@ -676,9 +689,11 @@ template <int NK, bool ALL = false> struct SelKernel {   // NK keys between two 
                     });
                 });
             });
+            if ((a0 / NK) % LN == LN - 1) l += l1, l1 = 0.0f;
         }
+        l += l1;
         simd<float, 16> inv = 0.0f;
-        inv.merge(1.0f / l, l > 0.0f);
+        inv.merge((1.0f / WS) / l, l > 0.0f);
         unroll<H>([&](auto h) XE_AI {
             simd<float, W> v;
             unroll<W / 16>([&](auto d) XE_AI { v.template select<16, 1>(16 * d) = o.template select<16, 1>(256 * d + 16 * h); });
