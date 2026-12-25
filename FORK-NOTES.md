@@ -2,8 +2,8 @@
 
 This is a personal fork of [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata). The fork's `main`
 is the upstream `main`, unchanged apart from this file and the banner at the top of `README.md`. The work is on
-one branch, `long-context` (commits listed below). The older branch `nano-handoff` is an ancestor of it and holds
-nothing extra. **Nothing here has been offered to upstream, and nothing here is endorsed by the
+one branch, `long-context` (commits listed below). An earlier branch `nano-handoff` (up to commit `2e82508c0`) was
+deleted from the fork; its commits are part of `long-context`. **Nothing here has been offered to upstream, and nothing here is endorsed by the
 PolyStrata maintainers.**
 
 ## How this was made, and what that means
@@ -44,7 +44,7 @@ order. It has **not** been rebased onto the current upstream `main`.
 
 - **Decode text is not reproducible in the default mode.** The speculative guesses depend on timing, so the same prompt
   gives different texts from run to run, also on unmodified upstream code (baseline: 3 different texts in 23 runs).
-  With `--window 1` (no guesses) the text was byte-identical to the baseline (nano-graphs: 5 of 5 runs, nano-handoff: 12
+  With `--window 1` (no guesses) the text was byte-identical to the baseline (nano-graphs: 5 of 5 runs, the state up to `2e82508c0`: 12
   of 12). In the default mode that was **not** established.
 - **The prompt pipeline is opt-in** because in a follow-up check one of 7 pipeline runs gave a different text. A noise
   test showed different texts without the pipeline too (4 different texts for the same 10K prompt in 9 runs), so the
@@ -64,7 +64,7 @@ order. It has **not** been rebased onto the current upstream `main`.
   262144 on one card (`STRATA_POLY_OMNI_TREE=0`), Ornith Quality with 262144 on 4 cards all loaded and answered a
   needle-in-a-haystack question correctly (29 of 29 runs, 3 depths each, plus the later runs named in the table above;
   a single needle in filler text without look-alike distractors). That is not a quality result. Prompt reading is slow
-  (see the next section). Generation slows with the context; the three commits after `nano-handoff` reduce that slowdown
+  (see the next section). Generation slows with the context; the three commits after `2e82508c0` reduce that slowdown
   for Kolibri 1 and Nano. The "short" baselines come from a different measurement setup than the long runs, so only
   differences between long-context points are reliable. One Nano run at 944k tokens answered with 713 tokens and a
   repetition share of 0.14 (n=1, cause unknown).
