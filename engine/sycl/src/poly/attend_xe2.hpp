@@ -16,4 +16,9 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
                float* score, size_t cap, float* out, int n_head, int kv_heads, float scale, int window, int ring,
                bool whole, const long long* at, long long keys);
 
+/// attend_batch() for a prompt batch's rows that each attend the last `window` keys, in a ring of `ring` rows (0: none), on
+/// the XMX engines: a head's sums go in another order.  False: nothing launched, for another shape or card.
+bool window_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, float* out, float scale, int dim, int n_head,
+                  int kv_heads, int window, int ring, long long pos, int rows);
+
 }  // namespace strata::poly::xe2

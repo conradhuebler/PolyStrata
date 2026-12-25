@@ -2229,6 +2229,9 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     if (kcache && vcache && !kq8.codes && !vq8.codes && !window && !ring && !whole && !sinks && !ml_out && !bias &&
         attend_batch_mkl(q, kcache, vcache, pos, rows, score, score_floats, work, out, dim, n_head, kv_heads, scale, stream))
         return;
+    if (kcache && vcache && !kq8.codes && !vq8.codes && window > 0 && rows >= 32 && !whole && !sinks && !ml_out && !bias &&
+        xe2::window_batch(strata::sycl_dev::q(stream).q, q, kcache, vcache, out, scale, dim, n_head, kv_heads, window, ring, (long long) pos, rows))
+        return;
     attend(q, kcache, vcache, pos, rows, score, rows, out, dim, n_head, kv_heads, scale, stream, window, ring, whole,
            nullptr, 0, score_floats, kq8, vq8, sinks, 0, ml_out);
 }
