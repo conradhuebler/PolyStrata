@@ -696,6 +696,8 @@ bool k_product(sycl::queue& q, int ty, const KProduct& p, int n_in, int n_out) {
     } else if (ty == 11 && n_in == 6144) k_launch<11, 4, 2>(q, p, n_in, n_out);
     else if (ty == 11 && n_in == 512) k_launch<11, 2, 4>(q, p, n_in, n_out);
     else if (ty == 14 && n_in == 2560) k_launch<14, 2, 4>(q, p, n_in, n_out);
+    // Ornith 35B, 1, 2 and 4 rows a thread: 111.7, 109.3, 105.7 tok/s
+    else if (ty == 14 && (n_in == 512 || n_in == 2048 || n_in == 4096)) k_launch<14, 2, 1>(q, p, n_in, n_out);
     else return false;
     return true;
 }
