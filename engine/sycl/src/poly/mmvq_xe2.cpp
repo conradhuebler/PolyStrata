@@ -125,6 +125,68 @@ template <int NB, int PB, int ROWS> struct Q8Kernel {
         es::block_store<float, ROWS>(a.y[m] + r0, out, es::properties{es::alignment<4>});
     }
 };
+// The same with C columns of inputs, back to back, and their outputs n_out apart: a row's weights are read once.
+template <int NB, int PB, int ROWS, int C> struct Q8Cols {
+    static constexpr int ROW = NB * 34, LB = PB < 32 ? PB : 32;   // a load's blocks
+    static_assert(NB % PB == 0 && PB % 16 == 0 && PB % LB == 0);
+    const uint8_t* w;
+    const uint8_t* x;
+    float* y;
+    int n_out;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int r0 = int(it.get_global_id(0)) * ROWS;
+        if (r0 >= n_out) return;
+        simd<float, 16> a[ROWS * C * 2];
+        unroll<ROWS * C * 2>([&](auto i) XE_AI { a[i] = 0.0f; });
+        for (int b0 = 0; b0 < NB; b0 += PB) {
+            simd<int, 32> xv[C * PB / 4];
+            simd<float, PB> xd[C];
+            unroll<C>([&](auto j) XE_AI {
+                unroll<PB / 16>([&](auto p) XE_AI {
+                    simd<int, 16 * 9> raw;
+                    load_dwords<16 * 9>(reinterpret_cast<const int*>(x) + 9 * (NB * j + b0) + 16 * 9 * p, raw);
+                    unroll<16>([&](auto b) XE_AI {
+                        constexpr int at = 16 * decltype(p)::value + decltype(b)::value;
+                        xv[PB / 4 * j + at / 4].template select<8, 1>(8 * (at % 4)) = raw.template select<8, 1>(9 * b + 1);
+                    });
+                    simd<sycl::half, 16> h = raw.template bit_cast_view<sycl::half>().template select<16, 18>(0);
+                    xd[j].template select<16, 1>(16 * p) = h;
+                });
+            });
+            unroll<ROWS>([&](auto r) XE_AI {
+                const uint8_t* wr = w + size_t(r0 + r) * ROW + 34 * b0;
+                unroll<PB / LB>([&](auto p) XE_AI {
+                    simd<int, LB * 34 / 4> raw;
+                    load_dwords<LB * 34 / 4>(reinterpret_cast<const int*>(wr + LB * 34 * p), raw);
+                    auto rw = raw.template bit_cast_view<short>();
+                    simd<sycl::half, LB> wh = raw.template bit_cast_view<sycl::half>().template select<LB, 17>(0);
+                    simd<float, LB> wd = wh;
+                    unroll<LB / 4>([&](auto c) XE_AI {
+                        constexpr int kk = LB / 4 * decltype(p)::value + decltype(c)::value;
+                        simd<short, 64> q;
+                        unroll<4>([&](auto b) XE_AI {
+                            q.template select<16, 1>(16 * b) = rw.template select<16, 1>(17 * (4 * c + b) + 1);
+                        });
+                        simd<int, 32> qi = q.template bit_cast_view<int>();
+                        simd<float, 16> d = by4(wd.template select<4, 1>(4 * c));
+                        unroll<C>([&](auto j) XE_AI {
+                            simd<int, 32> s = es::dp4a<int>(simd<int, 32>(0), qi, xv[PB / 4 * j + kk]);
+                            simd<float, 16> f = simd<int, 16>(s.template select<16, 2>(0) + s.template select<16, 2>(1));
+                            simd<float, 16> v = by4(xd[j].template select<4, 1>(4 * kk)) * f;
+                            constexpr int at = (decltype(r)::value * C + decltype(j)::value) * 2 + kk % 2;
+                            a[at] = fmadd(d, v, a[at]);
+                        });
+                    });
+                });
+            });
+        }
+        unroll<C>([&](auto j) XE_AI {
+            simd<float, ROWS> out;
+            unroll<ROWS>([&](auto r) XE_AI { out[int(r)] = tree_sum(a[(r * C + j) * 2], a[(r * C + j) * 2 + 1]); });
+            es::block_store<float, ROWS>(y + size_t(j) * n_out + r0, out, es::properties{es::alignment<4>});
+        });
+    }
+};
 template <int NB, int PB, int ROWS> void q8_launch(sycl::queue& q, Q8Args a, const int* n_out) {
     for (int i = 0; i < a.count; ++i) a.t0[i + 1] = a.t0[i] + n_out[i] / ROWS;
     q.parallel_for(sycl::nd_range<1>(size_t(a.t0[a.count] + WG - 1) / WG * WG, WG),
@@ -727,6 +789,30 @@ bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* 
     switch (n_in) {
         Q8_CASE(512, 16, 2) Q8_CASE(1536, 48, 2) Q8_CASE(2560, 80, 2) Q8_CASE(3072, 96, 2) Q8_CASE(3584, 112, 2)
         Q8_CASE(4096, 64, 1) Q8_CASE(6144, 96, 1) Q8_CASE(12288, 96, 1)
+        default: return false;
+    }
+#undef Q8_CASE
+}
+
+bool q8_cols(sycl::queue& q, const void* w, const void* x, float* y, int n_in, int n_out, int cols) {
+    if (cols < 2 || cols > 4 || n_out < 4 || n_out % 4 || !aligned(w, 8) || !aligned(x, 8) || !aligned(y, 4) || !card_ok(q)) return false;
+    // One row a thread, on an Arc Pro B70: 6144 x 2560 takes 32.1, 34.7 and 36.8 us with 2, 3 and 4 columns, with two
+    // rows 34.0, 37.2 and 41.9 (mmvq.cpp's kernel 65.8 and 76.6 with 2 and 4)
+    const sycl::nd_range<1> nd(size_t(n_out + WG - 1) / WG * WG, WG);
+    auto go = [&](auto nb, auto pb) {
+        auto one = [&](auto c) {
+            const Q8Cols<decltype(nb)::value, decltype(pb)::value, 1, decltype(c)::value> k{static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(x), y, n_out};
+            q.parallel_for(nd, [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+        };
+        if (cols == 2) one(std::integral_constant<int, 2>{});
+        else if (cols == 3) one(std::integral_constant<int, 3>{});
+        else one(std::integral_constant<int, 4>{});
+    };
+    using std::integral_constant;
+#define Q8_CASE(n, pb) case n: go(integral_constant<int, n / 32>{}, integral_constant<int, pb>{}); return true;
+    switch (n_in) {
+        Q8_CASE(512, 16) Q8_CASE(1536, 16) Q8_CASE(2560, 16) Q8_CASE(3072, 32) Q8_CASE(3584, 16) Q8_CASE(4096, 32)
+        Q8_CASE(6144, 32) Q8_CASE(12288, 32)
         default: return false;
     }
 #undef Q8_CASE

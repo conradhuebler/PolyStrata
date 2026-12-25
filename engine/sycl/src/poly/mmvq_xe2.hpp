@@ -13,6 +13,8 @@ bool& on();
 /// inputs.  False: not these shapes or this card.
 bool q8_many(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, const int* n_out, int count,
              int n_in);
+/// Y = W X for one Q8_0 matrix and 2 to 4 columns, back to back in x and y: a column's bits are q8_many()'s.
+bool q8_cols(sycl::queue& q, const void* w, const void* x, float* y, int n_in, int n_out, int cols);
 /// y[i] = W[i] x[i] for `count` MXFP4 matrices of one shape, 768 or 4096 inputs.
 bool mxfp4_slots(sycl::queue& q, const void* const* w, const void* const* x, float* const* y, int count, int n_in,
                  int n_out);
