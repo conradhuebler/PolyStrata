@@ -5,6 +5,7 @@
 // score of a key is sum_h relu(q[h] . k) * w over the routing heads, w = 1 / (n_route * sqrt(dim)), q and k rounded
 // to NVFP4.  Among equal scores the earlier key is taken, as transformers does (llama.cpp's partial_sort leaves it
 // open).  Compiled with -fp-model=precise: the rounding's divisions are divisions.
+#include "attend_xe2.hpp"
 #include "dev.hpp"
 
 #include "strata/poly/kernels.hpp"
@@ -375,6 +376,10 @@ void bie_attend(const float* q_, const uint16_t* kcache, const uint16_t* vcache,
                 float* out, float scale, const BieShape& s, const BieRows& r, void* stream) {
     check(s);
     if (r.rows <= 0) return;
+    if (!r.at && r.rows >= 32 &&
+        xe2::bie_batch(q(stream).q, q_, kcache, vcache, sel, sel_stride, out, scale, s.dim, s.n_head, s.kv_heads, s.sink, s.recent,
+                       (long long) r.pos, r.rows))
+        return;
     using HV = sycl::vec<sycl::half, 4>;
     using FV = sycl::vec<float, 4>;
     const int dim = s.dim, n_head = s.n_head, per_kv = s.n_head / s.kv_heads, width = s.kv_heads * s.dim, sink = s.sink,

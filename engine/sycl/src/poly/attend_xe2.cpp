@@ -11,6 +11,7 @@
 #include "xe.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
 #include <cstdlib>
@@ -304,6 +305,151 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
         else if (per % 2 == 0) launch<128, 2>(q, a);
         else launch<128, 1>(q, a);
     }
+    return true;
+}
+
+// ---- a prompt batch's attention over selected keys (bienenelfe.cpp's bie_attend()), on the XMX engines
+//
+// A thread takes a token and a KV head: 16 keys at a time it loads their rows once for the 12 heads that read them,
+// forms the scores as K (16 keys x 128 halves) times the queries and adds W^T (the weights) times V to float sums.  Queries
+// and weights go in as two halves each, the rounded value and the rest: with the first alone the outputs were off by up to
+// 5e-4, with both by 3e-6 as bie_attend()'s.  A running maximum a head as there.
+namespace {
+constexpr int BH = 12, BK = 16, BD = 128, BWG = 4;   // heads a KV head, keys at a time, values a head, threads a group
+struct BieBatch {
+    const float* q;
+    const half *kc, *vc;
+    const int32_t* sel;
+    float* out;
+    int sel_stride, n_head, kv_heads, sink, recent, pos, units;
+    float scale;
+    static constexpr int LO = 16 * BD * 2;   // bytes of a thread's queries' rests, in local memory
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        namespace xm = es::xmx;
+        es::slm_init<BWG * LO>();
+        const uint32_t lo_at = uint32_t(it.get_local_id(0)) * LO;
+        const int id = int(it.get_global_id(0));
+        if (id >= units) return;
+        const int t = id / kv_heads, g = id % kv_heads, p = pos + t, width = kv_heads * BD;
+        const int32_t* sl = sel + size_t(t) * sel_stride;
+        const int cnt = int(simd<int, 1>(es::block_load<int, 1>(sl))[0]);
+        // the keys in their order: the first ns, the cnt selected ones, the nr from r0
+        const int ns = sink < p + 1 ? sink : p + 1, r0 = sink > p - recent + 1 ? sink : p - recent + 1, nr = p - r0 + 1 > 0 ? p - r0 + 1 : 0;
+        const int all = ns + cnt + nr;
+        // the queries, a head a lane: 8 pairs of values by 16 lanes for each 16 values
+        simd<int, 16 * BD / 2> qb = 0, qlo = 0;
+        const size_t row = (size_t(t) * n_head + size_t(g) * BH) * BD;
+        unroll<BH>([&](auto h) XE_AI {
+            const simd<float, BD> qf = load_row<BD>(q + row + h * BD);
+            simd<half, BD> qh = qf;
+            qb.template select<BD / 2, 16>(h) = qh.template bit_cast_view<int>();
+            qh = simd<float, BD>(qf - simd<float, BD>(qh));
+            qlo.template select<BD / 2, 16>(h) = qh.template bit_cast_view<int>();
+        });
+        unroll<BD / 16>([&](auto d) XE_AI {
+            es::slm_block_store<int, 128>(lo_at + 512 * d, simd<int, 128>(qlo.template select<128, 1>(128 * d)), es::properties{es::alignment<16>});
+        });
+        constexpr float ninf = -std::numeric_limits<float>::infinity();
+        simd<float, 16> m = ninf, l = 0.0f;
+        simd<float, 8 * BD> o8 = 0.0f;   // 16 values by 16, heads 0 to 7
+        simd<float, 4 * BD> o4 = 0.0f;   // and 8 to 11
+        const simd<int, BK> iota(0, 1);
+        const auto *kb = kc + size_t(g) * BD, *vb = vc + size_t(g) * BD;
+        for (int a0 = 0; a0 < all; a0 += BK) {
+            simd<int, BK> a = iota + a0;
+            const es::simd_mask<BK> none = a >= all;
+            a.merge(simd<int, BK>(all - 1), none);
+            simd<int, BK> key = a;
+            const es::simd_mask<BK> late = a >= ns + cnt, chosen = (a >= ns) & (a < ns + cnt);
+            key.merge(a - (ns + cnt) + r0, late);
+            if (chosen.any()) {
+                simd<int, BK> at = a - ns;
+                at.merge(simd<int, BK>(0), !chosen);
+                key.merge(es::gather<int, BK>(sl + 1, simd<uint32_t, BK>(at * 4)), chosen);
+            }
+            simd<half, BK * BD> r;
+            // the values are asked for with the keys, and used after them
+            unroll<BK>([&](auto k) XE_AI { fetch<BD / 2>(vb + size_t(unsigned(int(key[k]))) * width); });
+            unroll<BK>([&](auto k) XE_AI { r.template select<BD, 1>(BD * k) = load_row<BD>(kb + size_t(unsigned(int(key[k]))) * width); });
+            simd<float, 256> s = 0.0f;   // a key's 16 lanes
+            unroll<BD / 16>([&](auto d) XE_AI {
+                const simd<half, 256> b = qb.template bit_cast_view<half>().template select<256, 1>(256 * d);
+                simd<int, 128> rest = es::slm_block_load<int, 128>(lo_at + 512 * d, es::properties{es::alignment<16>});
+                const simd<half, 256> bl = rest.template bit_cast_view<half>();
+                unroll<2>([&](auto u) XE_AI {
+                    const simd<half, 128> ka = r.template replicate_vs_w_hs<8, BD, 16, 1>(8 * BD * u + 16 * d);
+                    s.template select<128, 1>(128 * u) = xm::dpas<8, 8, float>(simd<float, 128>(s.template select<128, 1>(128 * u)), b, ka);
+                    s.template select<128, 1>(128 * u) = xm::dpas<8, 8, float>(simd<float, 128>(s.template select<128, 1>(128 * u)), bl, ka);
+                });
+            });
+            s *= scale;
+            if (none.any()) unroll<BK>([&](auto k) XE_AI { s.template select<16, 1>(16 * k).merge(simd<float, 16>(ninf), es::simd_mask<16>(none[k])); });
+            simd<float, 128> x8 = es::max<float>(simd<float, 128>(s.template select<128, 1>(0)), simd<float, 128>(s.template select<128, 1>(128)));
+            simd<float, 64> x4 = es::max<float>(simd<float, 64>(x8.template select<64, 1>(0)), simd<float, 64>(x8.template select<64, 1>(64)));
+            simd<float, 32> x2 = es::max<float>(simd<float, 32>(x4.template select<32, 1>(0)), simd<float, 32>(x4.template select<32, 1>(32)));
+            simd<float, 16> mn = es::max<float>(simd<float, 16>(x2.template select<16, 1>(0)), simd<float, 16>(x2.template select<16, 1>(16)));
+            mn = es::max<float>(mn, m);
+            const es::simd_mask<16> up = mn > m;
+            if (up.any()) {
+                simd<float, 16> keep = 1.0f;
+                keep.merge(es::exp(simd<float, 16>(m - mn)), up);
+                l *= keep;
+                unroll<BD / 16>([&](auto d) XE_AI {
+                    unroll<8>([&](auto h) XE_AI { o8.template select<16, 1>(128 * d + 16 * h) *= float(keep[h]); });
+                    unroll<4>([&](auto h) XE_AI { o4.template select<16, 1>(64 * d + 16 * h) *= float(keep[8 + h]); });
+                });
+                m = mn;
+            }
+            simd<half, BH * BK> w, wl;   // a head's 16 weights, and their rests
+            unroll<BK>([&](auto k) XE_AI {
+                simd<float, 16> e = es::exp(simd<float, 16>(s.template select<16, 1>(16 * k) - m));
+                l += e;
+                simd<half, 16> eh = e;
+                w.template select<BH, BK>(k) = eh.template select<BH, 1>(0);
+                eh = simd<float, 16>(e - simd<float, 16>(eh));
+                wl.template select<BH, BK>(k) = eh.template select<BH, 1>(0);
+            });
+            unroll<BK>([&](auto k) XE_AI { r.template select<BD, 1>(BD * k) = load_row<BD>(vb + size_t(unsigned(int(key[k]))) * width); });
+            unroll<BD / 16>([&](auto d) XE_AI {
+                simd<half, 256> b;   // two keys' values side by side
+                unroll<8>([&](auto y) XE_AI {
+                    b.template select<16, 2>(32 * y) = r.template select<16, 1>(2 * y * BD + 16 * d);
+                    b.template select<16, 2>(32 * y + 1) = r.template select<16, 1>((2 * y + 1) * BD + 16 * d);
+                });
+                o8.template select<128, 1>(128 * d) = xm::dpas<8, 8, float>(simd<float, 128>(o8.template select<128, 1>(128 * d)), b, simd<half, 128>(w.template select<128, 1>(0)));
+                o8.template select<128, 1>(128 * d) = xm::dpas<8, 8, float>(simd<float, 128>(o8.template select<128, 1>(128 * d)), b, simd<half, 128>(wl.template select<128, 1>(0)));
+                o4.template select<64, 1>(64 * d) = xm::dpas<8, 4, float>(simd<float, 64>(o4.template select<64, 1>(64 * d)), b, simd<half, 64>(w.template select<64, 1>(128)));
+                o4.template select<64, 1>(64 * d) = xm::dpas<8, 4, float>(simd<float, 64>(o4.template select<64, 1>(64 * d)), b, simd<half, 64>(wl.template select<64, 1>(128)));
+            });
+        }
+        const simd<float, 16> inv = 1.0f / l;   // at least one key: the token's own
+        unroll<BH>([&](auto h) XE_AI {
+            simd<float, BD> v;
+            unroll<BD / 16>([&](auto d) XE_AI {
+                if constexpr (decltype(h)::value < 8) v.template select<16, 1>(16 * d) = o8.template select<16, 1>(128 * d + 16 * h);
+                else v.template select<16, 1>(16 * d) = o4.template select<16, 1>(64 * d + 16 * (h - 8));
+            });
+            v *= float(inv[h]);
+            es::block_store<float, BD>(out + row + h * BD, v, es::properties{es::alignment<8>});
+        });
+    }
+};
+}  // namespace
+
+bool bie_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, float* out,
+               float scale, int dim, int n_head, int kv_heads, int sink, int recent, long long pos, int rows) {
+    static const bool on = [] {   // STRATA_SYCL_BIE_XMX=0: a batch's attention over selected keys as a few tokens' is
+        const char* v = std::getenv("STRATA_SYCL_BIE_XMX");
+        return !(v && v[0] == '0');
+    }();
+    const auto al = [](const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; };
+    if (!on || dim != BD || kv_heads < 1 || n_head != BH * kv_heads || rows < 1 || pos + rows > (1ll << 30) || !al(qv, 8) || !al(kc, 8) || !al(vc, 8) ||
+        !al(out, 8) || !al(sel, 4) || poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    const int units = rows * kv_heads;
+    const BieBatch k{qv, reinterpret_cast<const half*>(kc), reinterpret_cast<const half*>(vc), sel, out, sel_stride, n_head, kv_heads, sink, recent, int(pos), units, scale};
+    q.parallel_for(sycl::nd_range<1>(size_t(units + BWG - 1) / BWG * BWG, BWG), sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                   [k](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
     return true;
 }
 

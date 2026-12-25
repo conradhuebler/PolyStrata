@@ -121,9 +121,11 @@ int main() {
     BieShape s;
     const int width = s.kv_heads * s.dim, hq = s.n_head * s.dim, stride = s.top_k + 1;
     const float w = 1.0f / (float(s.n_route) * std::sqrt(float(s.dim)));
-    struct Case { int ctx, pos, rows; bool ties; };
+    struct Case { int ctx, pos, rows; bool ties; float peak = 0.0f; };   // peak: the score of key 0, far above the others'
     for (const Case c : {Case{3000, 2500, 4, false}, Case{3000, 2180, 6, true}, Case{20000, 19990, 3, false}, Case{20000, 16395, 8, true}, Case{40000, 39999, 1, true},
-                         Case{6000, 5960, 24, false}, Case{20000, 19960, 40, false}}) {
+                         Case{6000, 5960, 24, false}, Case{20000, 19960, 40, false},
+                         Case{9000, 8480, 512, false}, Case{9000, 8900, 48, false, 8.0f}, Case{9000, 8900, 48, false, 11.0f},
+                         Case{9000, 8900, 48, false, 16.0f}}) {
         const int ctx = c.ctx, rows = c.rows, pos = c.pos;
         std::vector<float> kf((size_t) ctx * width), vf(kf.size()), qf((size_t) rows * hq), qr(qf.size());
         std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -131,6 +133,12 @@ int main() {
         for (float& v : kf) v = c.ties ? codes[g() % 8] * (g() % 2 ? 1.0f : -1.0f) * 0.25f : nd(g);
         for (float& v : vf) v = nd(g);
         for (float& v : qf) v = c.ties ? codes[g() % 8] * (g() % 2 ? 1.0f : -1.0f) * 0.5f : nd(g) * 1.5f;
+        // a peak: thousands of small weights that a half holds without its leading bit, or not at all
+        if (c.peak > 0.0f)
+            for (size_t i = 0; i < qf.size(); ++i) {
+                const size_t hd = i % hq / s.dim;
+                qf[i] = kf[hd / (s.n_head / s.kv_heads) * s.dim + i % s.dim] * c.peak / std::sqrt(float(s.dim));
+            }
         // with ties: most keys score nothing with most heads, so that whole runs of keys are equal at zero
         if (c.ties)
             for (int j = 0; j < ctx; ++j)
@@ -226,7 +234,7 @@ int main() {
             }
             bie_select(dqr, dk, pooled ? dpool : nullptr, pool_rows, pool_words, -1, dscore, work_floats, dsel, stride, s, r, nullptr);
             bie_attend(dq, dk, dv, dsel, stride, dout, 1.0f / std::sqrt(float(s.dim)), s, r, nullptr);
-            if (rows == 1 && std::getenv("BIE_TIME")) {   // a decoded token's launches, for the record
+            if ((rows == 1 || rows >= 32) && std::getenv("BIE_TIME")) {   // a decoded token's launches, for the record
                 const auto timed = [&](const char* name, auto&& f) {
                     q.wait();
                     const auto t0 = std::chrono::steady_clock::now();

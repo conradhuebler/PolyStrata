@@ -16,4 +16,9 @@ bool attend(sycl::queue& q, int dim, const float* query, const uint16_t* kc, con
                float* score, size_t cap, float* out, int n_head, int kv_heads, float scale, int window, int ring,
                bool whole, const long long* at, long long keys);
 
+/// bie_attend() (bienenelfe.cpp) of a prompt batch, on the XMX engines: a head's sums go in another order, and its query and
+/// weights are halves.  False: nothing launched, for another shape or card.
+bool bie_batch(sycl::queue& q, const float* qv, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int sel_stride, float* out,
+               float scale, int dim, int n_head, int kv_heads, int sink, int recent, long long pos, int rows);
+
 }  // namespace strata::poly::xe2
