@@ -180,6 +180,16 @@ int main() {
             both(what.c_str(), {{out, size_t(to) * rows * 4}}, [&] { xe2::on() = true; gemv_f32(mat, many, out, in, to, to, rows, nullptr); },
                  [&] { xe2::on() = false; gemv_f32(mat, many, out, in, to, to, rows, nullptr); xe2::on() = true; });
         }
+    // a prompt batch's conv4_silu(), 16 rows a work-item, against batches of up to 63 rows, one work-item a channel
+    for (const int rows : {64, 100, 515}) {
+        const int C = 96;
+        float *x = buf(size_t(rows) * C, 1.0f), *w = buf(size_t(C) * 4, 1.0f), *st = buf(size_t(C) * 3, 1.0f), *y = buf(size_t(rows) * C, 1.0f);
+        both(("conv4_silu blocks " + std::to_string(rows)).c_str(), {{st, size_t(C) * 12}, {y, size_t(rows) * C * 4}},
+             [=] { conv4_silu(x, st, w, y, C, rows, nullptr); },
+             [=] {
+                 for (int r = 0; r < rows; r += 63) conv4_silu(x + size_t(r) * C, st, w, y + size_t(r) * C, C, std::min(63, rows - r), nullptr);
+             });
+    }
     std::printf("kolibri_fused_test: %d checks, %d failed\n", checks, bad);
     return bad != 0;
 }
