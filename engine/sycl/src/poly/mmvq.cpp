@@ -2775,12 +2775,14 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
             mmq_by_type(ggml_type, [&](auto t) { dequant_halves<t()>(static_cast<const uint8_t*>(w), wh, int(w_rows), int(w_cols), stream); });
         // the dpas kernel where it was faster than oneMKL in the model: 4096 columns at 768 rows of the batch or more (a
         // recurrent layer's output, 2048 x 4096: 612 -> 520 us a 1024-row batch on the Arc B390; at 8192 x 2048 and
-        // 4096 x 2048 the two were the same).  STRATA_SYCL_DENSE_DPAS=0: oneMKL for all.
+        // 4096 x 2048 the two were the same).  Only on an integrated card: on an Arc Pro B70 it took 3.7 ms for 2560 x 6144
+        // at 2048 rows, oneMKL 0.57 for 6144 x 2560.  STRATA_SYCL_DENSE_DPAS=0: oneMKL for all.
         static const bool dpas_env_on = [] {
             const char* v = std::getenv("STRATA_SYCL_DENSE_DPAS");
             return !(v && v[0] == '0');
         }();
-        const bool dpas_on = dpas_env_on && strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+        const bool dpas_on = dpas_env_on && q(stream).q.get_device().get_info<sycl::info::device::host_unified_memory>() &&
+                             strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
         const bool fits = dpas_on && w_cols % 32 == 0 && ld_dst % 8 == 0 && w_rows <= INT32_MAX && total_rows <= INT32_MAX;
         if (fits && w_cols >= 4096 && total_rows >= 768 && w_rows % 128 == 0) {
             dense_dpas<4, 4, 4, 8>(q(stream).q, wh, xh, dst, ld_dst, int(w_rows), int(w_cols), int(total_rows));
