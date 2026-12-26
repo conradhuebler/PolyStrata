@@ -86,6 +86,20 @@ bool decode_router_latent(const void* gate_f32, const void* latent_q8, const flo
 void gdp_conv3_norm_decode(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows, int k_rows, int width,
                            int v_channels, float eps, float q_scale, float k_scale, void* stream, int rows = 1,
                            float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
+/// A prompt batch's: hc3_pre_norm(), hc3_write_ffn_norm(), gdp_gate_norm() and sqrelu_clamp() that leave their rows in xq
+/// as Mmq::quantize() writes them (Mmq::q8_bytes() bytes), the same halves, for the product that follows (lin_half()).
+/// The last two write no floats.
+void hc3_pre_norm_half(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm, float* xn,
+                       float* shortcut, void* xq, int n_embd, int rows, float eps, void* stream, void* xq_short);
+void hc3_write_ffn_norm_half(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
+                             const float* ffn_norm, float* xn, void* xq, int n_embd, int rows, float eps, void* stream);
+void gdp_gate_norm_half(const float* o, const float* gate, const float* ssm_norm, void* xq, int rows, int heads, int v_dim, float eps,
+                        void* stream);
+void sqrelu_half(const float* x, void* xq, int rows, int cols, float limit, void* stream);
+/// A prompt batch's conv4_silu() of q, k and v (one after the other in state, w and out) and l2_norm_rows() of q and k in
+/// one launch; false: not this shape, nothing launched.
+bool gdp_conv_norm_batch(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows,
+                         int k_rows, int width, int v_channels, int rows, float eps, float q_scale, float k_scale, void* stream);
 /// Up to 4 tokens' gdp_recurrence() and gdp_gate_norm_q8() in one launch; false: not this shape, nothing launched.
 bool gdp_recurrence_gate_q8(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                             const float* beta, const float* dt_bias, const float* ssm_a, float* state, const float* gate,

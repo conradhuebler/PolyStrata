@@ -1351,4 +1351,96 @@ bool gdp_batch(sycl::queue& q, const float* qn, const float* kn, const float* vv
     return true;
 }
 
+namespace {
+// A recurrent layer's convolution, its activation and the norms of the queries' and keys' heads over a prompt batch: a
+// thread takes 128 channels, a head of them, and 16 tokens, whose three before them it reads from x (the first ones'
+// from the state).  conv4_silu() wrote each value for l2_norm_rows() to read and write again.
+struct ConvArgs {
+    const float* x[3];   // of the queries, the keys and the values, rows of ch[i] channels
+    int ch[3];
+    float* state;        // three values a channel, all channels one after the other
+    const float* w;      // four a channel
+    float* out;          // the queries' rows, then the keys', then the values'
+    int rows;
+    float eps, scale[2];
+};
+struct ConvKernel {
+    static constexpr int D = 128, CB = 16, AHEAD = 4;
+    ConvArgs a;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int id = int(it.get_global_id(0)), units = (a.ch[0] + a.ch[1] + a.ch[2]) / D, u = id % units, r0 = id / units * CB;
+        const int r1 = r0 + CB < a.rows ? r0 + CB : a.rows, all = u * D;
+        const int part = all < a.ch[0] ? 0 : all < a.ch[0] + a.ch[1] ? 1 : 2;
+        const int before = part == 0 ? 0 : part == 1 ? a.ch[0] : a.ch[0] + a.ch[1], ch = a.ch[part];
+        const float* x = a.x[part] + size_t(r0) * ch + (all - before);
+        float* out = a.out + size_t(before) * a.rows + size_t(r0) * ch + (all - before);
+        const int most = r1 - r0;
+        for (int t = 0; t < AHEAD && t < most; ++t) fetch<64>(x + t * ch), fetch<64>(x + t * ch + 64);
+        simd<float, D> w0, w1, w2, w3, h[3];
+        unroll<4>([&](auto i) XE_AI {   // the weights and the state lie channel by channel
+            constexpr int at = 32 * decltype(i)::value;
+            simd<float, 128> v = es::block_load<float, 128>(a.w + (size_t(all) + at) * 4, es::properties{es::alignment<8>});
+            w0.template select<32, 1>(at) = v.template select<32, 4>(0), w1.template select<32, 1>(at) = v.template select<32, 4>(1);
+            w2.template select<32, 1>(at) = v.template select<32, 4>(2), w3.template select<32, 1>(at) = v.template select<32, 4>(3);
+        });
+        float* st = a.state + size_t(all) * 3;
+        if (r0 == 0) {
+            unroll<4>([&](auto i) XE_AI {
+                constexpr int at = 32 * decltype(i)::value;
+                simd<float, 96> v;
+                v.template select<64, 1>(0) = es::block_load<float, 64>(st + 3 * at, es::properties{es::alignment<8>});
+                v.template select<32, 1>(64) = es::block_load<float, 32>(st + 3 * at + 64, es::properties{es::alignment<8>});
+                unroll<3>([&](auto j) XE_AI { h[j].template select<32, 1>(at) = v.template select<32, 3>(int(j)); });
+            });
+        } else {
+            unroll<3>([&](auto j) XE_AI { h[j] = load_row<D>(x - (3 - int(j)) * ch); });
+        }
+        const float scale = part < 2 ? a.scale[part] : 1.0f;
+        for (int t = 0; t < most; ++t) {
+            if (t + AHEAD < most) fetch<64>(x + AHEAD * ch), fetch<64>(x + AHEAD * ch + 64);
+            simd<float, D> v = load_row<D>(x), y;
+            simd<float, 16> ss = 0.0f;
+            unroll<4>([&](auto i) XE_AI {
+                constexpr int at = 32 * decltype(i)::value;
+                simd<float, 32> s = h[0].template select<32, 1>(at) * w0.template select<32, 1>(at);
+                s += h[1].template select<32, 1>(at) * w1.template select<32, 1>(at);
+                s += h[2].template select<32, 1>(at) * w2.template select<32, 1>(at);
+                s += v.template select<32, 1>(at) * w3.template select<32, 1>(at);
+                s *= es::inv(simd<float, 32>(es::exp(simd<float, 32>(-s)) + 1.0f));
+                y.template select<32, 1>(at) = s;
+                ss += s.template select<16, 1>(0) * s.template select<16, 1>(0);
+                ss += s.template select<16, 1>(16) * s.template select<16, 1>(16);
+            });
+            if (part < 2) y *= scale * float(es::rsqrt(simd<float, 1>(sum16(ss) + a.eps))[0]);
+            es::block_store<float, D>(out, y, es::properties{es::alignment<8>});
+            h[0] = h[1], h[1] = h[2], h[2] = v;
+            x += ch, out += ch;
+        }
+        if (r0 == 0) {   // the only reader of the state leaves the next batch's, the last three rows of x
+            x = a.x[part] + size_t(a.rows - 3) * ch + (all - before);
+            unroll<3>([&](auto j) XE_AI { h[j] = load_row<D>(x + int(j) * ch); });
+            unroll<4>([&](auto i) XE_AI {
+                constexpr int at = 32 * decltype(i)::value;
+                simd<float, 96> v;
+                unroll<3>([&](auto j) XE_AI { v.template select<32, 3>(int(j)) = h[j].template select<32, 1>(at); });
+                es::block_store<float, 64>(st + 3 * at, simd<float, 64>(v.template select<64, 1>(0)), es::properties{es::alignment<8>});
+                es::block_store<float, 32>(st + 3 * at + 64, simd<float, 32>(v.template select<32, 1>(64)), es::properties{es::alignment<8>});
+            });
+        }
+    }
+};
+}  // namespace
+
+bool conv_norm_batch(sycl::queue& q, const float* qx, const float* kx, const float* vx, float* state, const float* w, float* out, int q_ch,
+                     int k_ch, int v_ch, int rows, float eps, float q_scale, float k_scale) {
+    if (rows < 2 * ConvKernel::CB || q_ch < 1 || k_ch < 1 || v_ch < 1 || q_ch % 128 || k_ch % 128 || v_ch % 128 || !aligned(qx, 8) ||
+        !aligned(kx, 8) || !aligned(vx, 8) || !aligned(state, 8) || !aligned(w, 8) || !aligned(out, 8) ||
+        poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    const ConvArgs a{{qx, kx, vx}, {q_ch, k_ch, v_ch}, state, w, out, rows, eps, {q_scale, k_scale}};
+    const size_t n = size_t((rows + ConvKernel::CB - 1) / ConvKernel::CB) * size_t((q_ch + k_ch + v_ch) / 128);
+    q.parallel_for(sycl::nd_range<1>(n, 1), [k = ConvKernel{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
 }  // namespace strata::poly::xe2

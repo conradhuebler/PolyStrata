@@ -19528,7 +19528,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
         // left as it was for whatever reads it next (both exact): its product comes out divided by the same.
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
-        if (!guard && xq_is_half && xq && mm_rows_active(w.n_in)) {
+#if defined(STRATA_GPU_SYCL)
+        const bool takes_halves = true;   // Mmq::mul() reads quantize()'s halves
+#else
+        const bool takes_halves = mm_rows_active(w.n_in);
+#endif
+        if (!guard && xq_is_half && xq && takes_halves) {
 #if defined(STRATA_GPU_METAL)
             const bool held = same_x_ > 0 && xq == held_xq_ && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
             poly::DenseI8EpochScope i8_ep(held ? held_x_epoch() : 0);
@@ -19537,8 +19542,8 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             return;
         }
         const bool keep = quantize_once() && same_x_ > 0 && !guard;
-#if defined(STRATA_GPU_METAL)
-        // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        // On Metal and SYCL, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
 #else
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;

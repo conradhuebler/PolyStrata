@@ -131,7 +131,14 @@ void hc3_write(float* r, const float* mix, const float* w, const float* update, 
     });
 }
 
-void hc3_pre_norm(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm,
+namespace {
+// xi into what the next product reads: its Q8_1 block, or with HALF the half Mmq::quantize() makes of it
+template <bool HALF> inline void put_rounded(float xi, size_t i, void* xq) {
+    if constexpr (HALF) static_cast<sycl::half*>(xq)[i] = sycl::half(sycl::clamp(xi, -kHalfMax, kHalfMax));
+    else q81_store(xi, i, xq);
+}
+template <bool HALF>
+void pre_norm(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm,
                   float* xn, float* shortcut, void* xq, int n_embd, int rows, float eps, void* stream, void* xq_short) {
     if (rows <= 0) return;
     const bool dual = shortcut && wm;
@@ -153,17 +160,18 @@ void hc3_pre_norm(const float* r, const float* wa, const float* attn_norm, const
         for (size_t d = c.tx(); d < n; d += c.dx()) {
             const float a = read3(p + d, wa, n) * ka, xi = attn_norm ? a * attn_norm[d] : a;
             xn[t * n + d] = xi;
-            if (xq) q81_store(xi, t * n + d, xq);
+            if (xq) put_rounded<HALF>(xi, t * n + d, xq);
             if (dual) {
                 const float b = read3(p + d, wm, n) * kb, xs = moe_norm ? b * moe_norm[d] : b;
                 shortcut[t * n + d] = xs;
-                if (xq_short) q81_store(xs, t * n + d, xq_short);
+                if (xq_short) put_rounded<HALF>(xs, t * n + d, xq_short);
             }
         }
     });
 }
 
-void hc3_write_ffn_norm(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
+template <bool HALF>
+void write_ffn_norm(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
                         const float* ffn_norm, float* xn, void* xq, int n_embd, int rows, float eps, void* stream) {
     if (rows <= 0) return;
     launch(stream, grid(rows, 1, 1, row_threads(n_embd)), [=](const sycl::nd_item<3>& it) {
@@ -180,9 +188,30 @@ void hc3_write_ffn_norm(float* r, const float* mix, const float* w, const float*
         for (size_t d = c.tx(); d < n; d += c.dx()) {
             const float v = read3(p + d, w_ffn_read, n) * k, xi = ffn_norm ? v * ffn_norm[d] : v;
             xn[t * n + d] = xi;
-            if (xq) q81_store(xi, t * n + d, xq);
+            if (xq) put_rounded<HALF>(xi, t * n + d, xq);
         }
     });
+}
+// where the halves of a batch's rows lie in xq
+inline void* halves_in(void* xq, int rows, int cols) { return xq ? static_cast<uint8_t*>(xq) + mmq_halves_at(rows, cols) : nullptr; }
+}  // namespace
+
+void hc3_pre_norm(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm,
+                  float* xn, float* shortcut, void* xq, int n_embd, int rows, float eps, void* stream, void* xq_short) {
+    pre_norm<false>(r, wa, attn_norm, wm, moe_norm, xn, shortcut, xq, n_embd, rows, eps, stream, xq_short);
+}
+void hc3_pre_norm_half(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm,
+                       float* xn, float* shortcut, void* xq, int n_embd, int rows, float eps, void* stream, void* xq_short) {
+    pre_norm<true>(r, wa, attn_norm, wm, moe_norm, xn, shortcut, halves_in(xq, rows, n_embd), n_embd, rows, eps, stream,
+                   halves_in(xq_short, rows, n_embd));
+}
+void hc3_write_ffn_norm(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
+                        const float* ffn_norm, float* xn, void* xq, int n_embd, int rows, float eps, void* stream) {
+    write_ffn_norm<false>(r, mix, w, update, w_ffn_read, ffn_norm, xn, xq, n_embd, rows, eps, stream);
+}
+void hc3_write_ffn_norm_half(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
+                             const float* ffn_norm, float* xn, void* xq, int n_embd, int rows, float eps, void* stream) {
+    write_ffn_norm<true>(r, mix, w, update, w_ffn_read, ffn_norm, xn, halves_in(xq, rows, n_embd), n_embd, rows, eps, stream);
 }
 
 void hc3_head_norm(const float* r, const float* w_head_read, const float* out_norm, float* h, int n_embd, int rows,
@@ -195,6 +224,19 @@ void hc3_head_norm(const float* r, const float* w_head_read, const float* out_no
 void sqrelu_clamp(const float* x, float* y, int n, float limit, void* stream) {
     if (n <= 0) return;
     q(stream).parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) { y[i] = sqrelu(x[i], limit); });
+}
+
+void sqrelu_half(const float* x, void* xq, int rows, int cols, float limit, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 8) throw std::invalid_argument("nemochonk sqrelu_half: whole groups of 8");
+    auto* y = static_cast<sycl::half*>(halves_in(xq, rows, cols));
+    q(stream).parallel_for(sycl::range<1>(size_t(rows) * cols / 8), [=](sycl::id<1> id) {
+        const sycl::vec<float, 8> v = *reinterpret_cast<const sycl::vec<float, 8>*>(x + id[0] * 8);
+        sycl::vec<sycl::half, 8> h;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) h[k] = sycl::half(sycl::fmin(sqrelu(v[k], limit), kHalfMax));
+        *reinterpret_cast<sycl::vec<sycl::half, 8>*>(y + id[0] * 8) = h;
+    });
 }
 
 void sqrelu_q8_1(const float* x, void* x_q8, int n, float limit, void* stream) {
@@ -443,6 +485,7 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
 
 namespace {
 // gdp_gate_norm_q8() of output row b, head h, whose recurrence outputs are at o; the 32 lanes together
+template <bool HALF = false>
 inline void gate_norm_head(const float* o, const float* gate, const float* ssm_norm, float* y, void* y_q8, int b, int h,
                            int v_dim, float eps, int lane) {
     const size_t base = size_t(b) * v_dim;
@@ -455,8 +498,8 @@ inline void gate_norm_head(const float* o, const float* gate, const float* ssm_n
     const float inv = 1.0f / sycl::sqrt(sg_sum(v) / float(v_dim) + eps);
     for (int i = lane; i < v_dim; i += 32) {
         const float val = o[i] * silu(gate[base + i]) * inv * nw[i];
-        y[base + i] = val;
-        if (y_q8) q81_store(val, base + i, y_q8);
+        if (y) y[base + i] = val;
+        if (y_q8) put_rounded<HALF>(val, base + i, y_q8);
     }
 }
 }  // namespace
@@ -468,6 +511,20 @@ void gdp_gate_norm_q8(const float* o, const float* gate, const float* ssm_norm, 
         const Cu c{it};
         gate_norm_head(o + size_t(c.bx()) * v_dim, gate, ssm_norm, y, y_q8, c.bx(), c.bx() % heads, v_dim, eps, c.tx());
     });
+}
+void gdp_gate_norm_half(const float* o, const float* gate, const float* ssm_norm, void* xq, int rows, int heads, int v_dim, float eps,
+                        void* stream) {
+    if (rows <= 0 || heads <= 0) return;
+    void* const yh = halves_in(xq, rows, heads * v_dim);
+    launch(stream, grid(unsigned(rows) * unsigned(heads), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
+        const Cu c{it};
+        gate_norm_head<true>(o + size_t(c.bx()) * v_dim, gate, ssm_norm, nullptr, yh, c.bx(), c.bx() % heads, v_dim, eps, c.tx());
+    });
+}
+bool gdp_conv_norm_batch(const float* q_in, const float* k_in, const float* v_in, float* state, const float* w, float* out, int q_rows,
+                         int k_rows, int width, int v_channels, int rows, float eps, float q_scale, float k_scale, void* stream) {
+    return width == 128 && xe2::conv_norm_batch(q(stream).q, q_in, k_in, v_in, state, w, out, q_rows * width, k_rows * width, v_channels,
+                                                rows, eps, q_scale, k_scale);
 }
 // gdp_recurrence() and gdp_gate_norm_q8() of up to 4 tokens in one launch, their bits: a work-group a head, whose sub-groups
 // leave their columns' outputs in local memory for the first of them, one a token.  False: not this shape, nothing launched.
