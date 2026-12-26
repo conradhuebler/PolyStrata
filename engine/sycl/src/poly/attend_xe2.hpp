@@ -45,4 +45,9 @@ bool gdp_batch(sycl::queue& q, const float* qn, const float* kn, const float* vv
                const float* ssm_a, float* s, float* out, int rows, int heads, int dim, int v_dim, int r, float* snap, size_t snap_stride,
                unsigned snaps);
 
+// The convolution of a prompt batch's queries, keys and values in a GDP layer, its activation and the norms of the heads
+// of 128 queries and keys: conv4_silu() of each and l2_norm_rows() in one launch; false if the caller must do it.
+bool conv_norm_batch(sycl::queue& q, const float* qx, const float* kx, const float* vx, float* state, const float* w, float* out, int q_ch,
+                     int k_ch, int v_ch, int rows, float eps, float q_scale, float k_scale);
+
 }  // namespace strata::poly::xe2

@@ -146,6 +146,13 @@ private:
     float *latent_in_ = nullptr, *latent_out_ = nullptr, *hid_ = nullptr, *expert_out_ = nullptr;
     float* dec_rl_lat_ = nullptr;   ///< decode: router logits | latent input, contiguous for one D2H copy
     void *xq_lat_ = nullptr, *xq_hid_ = nullptr, *xq_short_ = nullptr;
+    int xn_halves_ = 0;   // the rows of xn_ that lie in mqx_ as halves (a prompt batch on SYCL)
+    void lin_xn(const Dev& w, float* y, int n);
+#if defined(STRATA_GPU_SYCL)
+    size_t halves_room(int n) const;
+    bool halves_product(const Dev& w, int n) const;
+    bool halves_lin(const Dev& w, const float* x, float* y, int n, const void* xh);
+#endif
     bool decode_wrote_hc3_ = false;
     // Decode's batched cached experts and CPU output staging (n == 1).
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;

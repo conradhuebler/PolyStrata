@@ -19,6 +19,7 @@
 #include <vector>
 
 namespace strata::gpu { sycl::queue& sycl_queue(void* stream); }
+namespace strata::poly { size_t mmq_halves_at(int64_t rows, int64_t cols); }
 namespace nc = strata::poly::nemochonk;
 
 namespace {
@@ -87,6 +88,26 @@ std::vector<float> un81(const std::vector<uint8_t>& raw) {
     return v;
 }
 
+// v's halves in xq are those Mmq::quantize() writes there for the rows of floats x
+void same_halves(const char* what, const Dv<uint8_t>& xq, const float* x, int rows, int cols) {
+    const size_t at = strata::poly::mmq_halves_at(rows, cols), n = size_t(rows) * cols;
+    Dv<uint8_t> want(at + n * 2);
+    strata::poly::Mmq::quantize(x, nullptr, want.p, 8, cols, cols, rows, nullptr);
+    const auto a = xq.host(), b = want.host();
+    size_t other = 0, first = n;
+    for (size_t i = 0; i < n; ++i) {
+        const bool d = std::memcmp(a.data() + at + 2 * i, b.data() + at + 2 * i, 2) != 0;
+        if (d && !other) first = i;
+        other += d;
+    }
+    if (other) {
+        uint16_t u, w;
+        std::memcpy(&u, a.data() + at + 2 * first, 2), std::memcpy(&w, b.data() + at + 2 * first, 2);
+        std::printf("  %zu of %zu halves differ, the first at %zu: %04x, quantize %04x\n", other, n, first, u, w);
+    }
+    same(what, other == 0);
+}
+
 void streams3() {
     const int n = 3072;
     for (int rows : {1, 5}) {
@@ -129,6 +150,23 @@ void streams3() {
         nc::hc3_write_ffn_norm(dr.p, dmix.p, dw.p, dup.p, dwa.p, dna.p, x.p, xq.p, n, rows, 1e-6f, nullptr);
         near("hc3_write_ffn_norm r", dr.host(), written(nullptr), 1e-5);
         near("hc3_write_ffn_norm x", x.host(), normed(written(nullptr), wa, na), 1e-5);
+        {   // the same rows with the halves in the Q8_1 rows' place
+            const size_t N = size_t(rows) * n, bytes = strata::poly::mmq_halves_at(rows, n) + N * 2;
+            Dv<uint8_t> ha(bytes), hb(bytes);
+            Dv<float> r3(r), r4(r), xa(N), sa(N);
+            nc::hc3_pre_norm(r3.p, dwa.p, dna.p, dwm.p, dnm.p, x.p, s.p, xq.p, n, rows, 1e-6f, nullptr, sq.p);
+            nc::hc3_pre_norm_half(r3.p, dwa.p, dna.p, dwm.p, dnm.p, xa.p, sa.p, ha.p, n, rows, 1e-6f, nullptr, hb.p);
+            same("hc3_pre_norm_half floats", xa.host() == x.host() && sa.host() == s.host());
+            same_halves("hc3_pre_norm_half", ha, x.p, rows, n);
+            same_halves("hc3_pre_norm_half shortcut", hb, s.p, rows, n);
+            nc::hc3_write_ffn_norm(r3.p, dmix.p, dw.p, dup.p, dwa.p, dna.p, x.p, xq.p, n, rows, 1e-6f, nullptr);
+            nc::hc3_write_ffn_norm_half(r4.p, dmix.p, dw.p, dup.p, dwa.p, dna.p, xa.p, ha.p, n, rows, 1e-6f, nullptr);
+            same("hc3_write_ffn_norm_half floats", r3.host() == r4.host() && xa.host() == x.host());
+            same_halves("hc3_write_ffn_norm_half", ha, x.p, rows, n);
+            nc::sqrelu_clamp(dup.p, x.p, int(N), 16.0f, nullptr);
+            nc::sqrelu_half(dup.p, ha.p, rows, n, 16.0f, nullptr);
+            same_halves("sqrelu_half", ha, x.p, rows, n);
+        }
         Dv<float> dr2(r);
         nc::hc3_write(dr2.p, dmix.p, dw.p, dup.p, n, rows, nullptr, dex.p);
         near("hc3_write extra", dr2.host(), written(&ex), 1e-5);
@@ -201,6 +239,28 @@ void gdp() {
         }
         near("gdp_gate_norm", y.host(), gn, 1e-5);
         near("gdp_gate_norm q8", un81(yq.host()), gn, 1e-2);
+        const size_t hat = strata::poly::mmq_halves_at(rows, H * V);
+        Dv<uint8_t> yh(hat + want.size() * 2);
+        nc::gdp_gate_norm_half(dw.p, dg.p, dn.p, yh.p, rows, H, V, 1e-6f, nullptr);
+        same_halves("gdp_gate_norm_half", yh, y.p, rows, H * V);
+        if (rows >= 32) {   // a batch's convolution, activation and norms in one launch, twice: the state goes on
+            const int qn = H * D, kn = R * H * D, vn = R * H * V, C = qn + kn + vn;
+            const auto xa = rnd(size_t(rows) * C), st = rnd(size_t(C) * 3), cw = rnd(size_t(C) * 4);
+            Dv<float> dx(xa), s1(st), s2(st), dcw(cw), o1(xa.size()), o2(xa.size());
+            const size_t rq = size_t(rows) * qn, rk = size_t(rows) * kn;
+            bool took = true;
+            for (int k = 0; k < 2; ++k) {
+                strata::poly::conv4_silu(dx.p, s1.p, dcw.p, o1.p, qn, rows, nullptr);
+                strata::poly::conv4_silu(dx.p + rq, s1.p + 3 * qn, dcw.p + 4 * qn, o1.p + rq, kn, rows, nullptr);
+                strata::poly::conv4_silu(dx.p + rq + rk, s1.p + 3 * (qn + kn), dcw.p + 4 * (qn + kn), o1.p + rq + rk, vn, rows, nullptr);
+                nc::l2_norm_rows(o1.p, rows * H, D, 1e-6f, 0.25f, nullptr);
+                nc::l2_norm_rows(o1.p + rq, rows * R * H, D, 1e-6f, 1.0f, nullptr);
+                took = took && nc::gdp_conv_norm_batch(dx.p, dx.p + rq, dx.p + rq + rk, s2.p, dcw.p, o2.p, H, R * H, D, vn, rows, 1e-6f, 0.25f, 1.0f, nullptr);
+            }
+            same("gdp_conv_norm_batch taken", took);
+            near("gdp_conv_norm_batch", o2.host(), o1.host(), 1e-5);
+            same("gdp_conv_norm_batch state", s1.host() == s2.host());
+        }
     }
     const int V = 128;
     // the convolution of a token and the norms of q and k

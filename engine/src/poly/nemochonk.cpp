@@ -802,6 +802,29 @@ bool Nemochonk::router_host_write() const {
     return on;
 }
 
+#if defined(STRATA_GPU_SYCL)
+// A prompt batch's kernels leave their rows as the halves its products read, in mqx_ where Mmq::quantize() would write them:
+// lin() made them of the floats for each matrix, and the Q8_1 rows the norms wrote were for nobody.  The shortcut's lie
+// behind the mixer's.  STRATA_SYCL_NEMO_HALVES=0: as before.
+size_t Nemochonk::halves_room(int n) const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SYCL_NEMO_HALVES");
+        return !(v && v[0] == '0');
+    }();
+    const size_t room = (Mmq::q8_bytes(n, n_embd_) + 255) / 256 * 256;
+    return on && n >= kStageRows && mmq_ && mqx_ && !prompt_lent_ && !work_lent_ && quantize_once() && 2 * room <= mqx_bytes_ ? room : 0;
+}
+bool Nemochonk::halves_lin(const Dev& w, const float* x, float* y, int n, const void* xh) {
+    if (!halves_product(w, n)) return false;
+    lin_half(w, x, y, n, xh);
+    return true;
+}
+bool Nemochonk::halves_product(const Dev& w, int n) const {
+    return halves_room(n) && !float_matrix(w.type) && Mmq::fits((int) w.type, w.n_out, w.n_in) &&
+           !(half_sum_guard_ && Mmq::half_sums((int) w.type)) && Mmq::q8_bytes(n, w.n_in) <= mqx_bytes_;
+}
+#endif
+
 void Nemochonk::layer_head(Layer& L, int il, int n) {
     if (n <= 0) return;
     const bool prof = nprof().mode != 0;
@@ -822,6 +845,19 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     }
     // Pre-mixer read (and the shortcut read from the same streams, while they are still pre-mixer), fused with the
     // RMS norm(s).
+    xn_halves_ = 0;
+    void* short_halves = nullptr;
+#if defined(STRATA_GPU_SYCL)
+    if (const size_t room = halves_room(n)) {
+        const bool moe = B.ffn == Ffn::kMoe;
+        invalidate_mqx();
+        if (moe) short_halves = (uint8_t*) mqx_ + room;
+        nemochonk::hc3_pre_norm_half(r_, fp(B.hc_attn_read), fp(L.attn_norm), moe ? fp(B.hc_moe_read) : nullptr,
+                                     moe ? fp(B.ffn_pre_exp_norm) : nullptr, xn_, moe ? shortcut_ : nullptr, mqx_, n_embd_, n,
+                                     rms_eps_, st_, short_halves);
+        xn_halves_ = n;
+    } else
+#endif
     if (B.ffn == Ffn::kMoe)
         nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), fp(B.hc_moe_read), fp(B.ffn_pre_exp_norm),
                                 xn_, shortcut_, xq_, n_embd_, n, rms_eps_, st_, n == 1 ? xq_short_ : nullptr);
@@ -859,8 +895,18 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     pre_routed_ = 0;
     const bool crossed = (size_t) il < crossed_.size() && crossed_[(size_t) il];
     if (h_prompt_log_ && B.ffn == Ffn::kMoe && (n >= 64 || (n > 1 && crossed)) && (size_t) n <= gqa_max_prompt_rows_ && !prof) {
+#if defined(STRATA_GPU_SYCL)
+        // the shortcut's product first: lin() may write mqx_ for the router's, and then the mixer's rows are made again
+        if (!(short_halves && halves_lin(B.latent_down, shortcut_, latent_in_, n, short_halves))) {
+            lin(B.latent_down, shortcut_, latent_in_, n);
+            xn_halves_ = 0;
+        }
+        if (!float_matrix(L.gate_inp.type)) xn_halves_ = 0;
+        lin(L.gate_inp, shortcut_, rl_, n);
+#else
         lin(L.gate_inp, shortcut_, rl_, n);
         lin(B.latent_down, shortcut_, latent_in_, n);
+#endif
         ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float), cudaMemcpyDeviceToHost,
                            cs(st_)), "router");
         ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
@@ -883,6 +929,15 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         }
         return;
     }
+    xn_halves_ = 0;
+#if defined(STRATA_GPU_SYCL)
+    if (halves_room(n)) {
+        invalidate_mqx();
+        nemochonk::hc3_write_ffn_norm_half(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
+                                           xn_, mqx_, n_embd_, n, rms_eps_, st_);
+        xn_halves_ = n;
+    } else
+#endif
     nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
                                   xn_, xq_, n_embd_, n, rms_eps_, st_);
     mark(2);
@@ -1048,11 +1103,19 @@ void Nemochonk::output_rows(int first, int rows, float* h) {
     }
 }
 
+// the first product of the feed-forward's normed rows
+void Nemochonk::lin_xn(const Dev& w, float* y, int n) {
+#if defined(STRATA_GPU_SYCL)
+    if (xn_halves_ == n && halves_lin(w, xn_, y, n, mqx_)) return;
+#endif
+    lin(w, xn_, y, n, xq_);
+}
+
 void Nemochonk::dense_ffn(const Block& B, int il, int n) {
     (void) il;
     const bool prof = nprof().mode == 1;
     double t0 = prof ? nemo_now_ms() : 0.0;
-    lin(B.ffn_up, xn_, h_, n, xq_);
+    lin_xn(B.ffn_up, h_, n);
     if (n == 1) {
         if (float_matrix(B.ffn_down.type)) {
             nemochonk::sqrelu_clamp(h_, h_, n_ff_, 16.0f, st_);
@@ -1061,6 +1124,12 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
             nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_, 16.0f, st_);
             lin(B.ffn_down, h_, fo_, 1, xq_hid_);
         }
+#if defined(STRATA_GPU_SYCL)
+    } else if (halves_product(B.ffn_down, n)) {
+        invalidate_mqx();
+        nemochonk::sqrelu_half(h_, mqx_, n, n_ff_, 16.0f, st_);
+        lin_half(B.ffn_down, h_, fo_, n, mqx_);
+#endif
     } else {
         nemochonk::sqrelu_clamp(h_, h_, n * n_ff_, 16.0f, st_);
         lin(B.ffn_down, h_, fo_, n);
@@ -1089,6 +1158,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     };
     if (!(n == 1 && decode_q8_many(n_embd_, proj, 6, xq_, st_))) {
 #if defined(STRATA_GPU_SYCL)
+        SameX same(*this);
+        if (xn_halves_ == n) hold_x(xn_, n_embd_, n, -1, mqx_);
         lin_same_x({{&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_}, {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_},
                     {&B.beta, gdp_beta_}}, xn_, n, xq_);
 #else
@@ -1160,6 +1231,11 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             st_);
         nemochonk::l2_norm_qk_decode(qc, kc, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d), 1.0f,
                                      st_);
+#if defined(STRATA_GPU_SYCL)
+    } else if (!snap_bits_ && halves_room(n) &&
+               nemochonk::gdp_conv_norm_batch(gdp_q_, gdp_k_, gdp_v_, B.conv_state, conv_w, qc, (int) h, (int) (r * h), (int) d,
+                                              (int) v_channels, n, 1e-6f, 1.0f / sqrtf((float) d), 1.0f, st_)) {
+#endif
     } else {
         float* const snap_conv = snap_bits_ ? snap_at_ + (B.conv_state - state_) : nullptr;
         conv4_silu(gdp_q_, B.conv_state, conv_w, qc, (int) q_channels, n, st_, snap_conv, snap_stride_, snap_bits_);
@@ -1179,6 +1255,12 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
+#if defined(STRATA_GPU_SYCL)
+    } else if (halves_product(B.wo, n)) {
+        invalidate_mqx();
+        nemochonk::gdp_gate_norm_half(gdp_o_, gdp_gate_, fp(B.ssm_norm), mqx_, n, (int) h, (int) v, rms_eps_, st_);
+        lin_half(B.wo, gdp_out_, ao_, n, mqx_);
+#endif
     } else {
         nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, n);
@@ -1365,7 +1447,11 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     const bool attn_batched = n == 1 && decode_q8_many(n_embd_, attn_proj, 5, xq_, st_);
     if (!attn_batched) {
 #if defined(STRATA_GPU_SYCL)
-        lin_same_x({{&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_}}, xn_, n, xq_);
+        {
+            SameX same(*this);
+            if (xn_halves_ == n) hold_x(xn_, n_embd_, n, -1, mqx_);
+            lin_same_x({{&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_}}, xn_, n, xq_);
+        }
 #else
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
@@ -1433,6 +1519,29 @@ void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, 
         pick[e] = p + B.probs_b[(size_t) e];
     }
     float sum = 0.f;
+    // One pass that keeps the best so far in order, the first of equals ahead: the experts the passes below find.
+    constexpr int kMost = 16;
+    if (n_used_ <= kMost && n_used_ <= n_expert_) {
+        float top[kMost];
+        int at[kMost], have = 0;
+        const int most = n_used_;
+        for (int e = 0; e < n_expert_; ++e) {
+            const float v = pick[e];
+            if (have == most ? !(v > top[most - 1]) : !(v > -INFINITY)) continue;
+            int k = have < most ? have++ : most - 1;
+            for (; k > 0 && v > top[k - 1]; --k) top[k] = top[k - 1], at[k] = at[k - 1];
+            top[k] = v, at[k] = e;
+        }
+        if (have == most) {
+            for (int k = 0; k < most; ++k) ids[k] = at[k], w[k] = probs[at[k]], sum += w[k];
+            const float denom = w_norm_ ? std::max(sum, kMinWeightSum) : 1.0f;
+            for (int k = 0; k < most; ++k) {
+                w[k] /= denom;
+                if (w_scale_ != 0.0f) w[k] *= w_scale_;
+            }
+            return;
+        }
+    }
     for (int k = 0; k < n_used_; ++k) {
         int best = 0;
         for (int e = 1; e < n_expert_; ++e)
@@ -1794,8 +1903,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
     }
     // Shared expert: ungated squared-ReLU, reads the post-mixer normed input (xn_).
     const double sh0 = pmode ? nemo_now_ms() : 0.0;
-    lin(L.sh_up, xn_, h_, n, xq_);
+    lin_xn(L.sh_up, h_, n);
 #if defined(STRATA_GPU_SYCL)
+    if (halves_product(L.sh_down, n)) {
+        invalidate_mqx();
+        nemochonk::sqrelu_half(h_, mqx_, n, n_ff_shexp_, 16.0f, st_);
+        lin_half(L.sh_down, h_, fo_, n, mqx_);
+    } else
     if (n <= 4 && fused_dec() && n_ff_shexp_ % 32 == 0 && !float_matrix(L.sh_down.type)) {
         nemochonk::sqrelu_q8_1(h_, q8_, n * n_ff_shexp_, 16.0f, st_);
         lin(L.sh_down, h_, fo_, n, q8_);
@@ -1836,8 +1950,11 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
         route(il, hlog + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
               ws.data() + (size_t) t * n_used_, tmp.data());
     };
+    constexpr int kRouteRows = 32;   // a token is a microsecond or two: too little for a task
     if (workers_ && n >= 64)
-        workers_->run(n, route_one);
+        workers_->run((n + kRouteRows - 1) / kRouteRows, [&](int b) {
+            for (int t = b * kRouteRows; t < std::min(n, (b + 1) * kRouteRows); ++t) route_one(t);
+        });
     else
         for (int t = 0; t < n; ++t) route_one(t);
     if (pmode) {
