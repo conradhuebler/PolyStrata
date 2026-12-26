@@ -65,14 +65,15 @@ bool norm_chain(sycl::queue& q, const NormChain& c, int n);
 /// bits of strata::poly::gemv_f32().
 bool gemv_f32(sycl::queue& q, const float* w, const float* x, float* y, int n_in, int n_out, int rows);
 
-/// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs rounded to 8 bits.  Whether they take rows
+/// A prompt batch's experts on the XMX engines, MXFP4 with 768 or 4096 inputs, as halves.  Whether they take rows
 /// of K values in the room xq: the rows' writers (nemochonk_kernels.cpp) and mxfp4_grouped() ask the same.
 /// STRATA_SYCL_XE2_PROMPT=0: never.
 bool& prompt_on();
 bool prompt_rows(sycl::queue& q, int K, const void* xq);
-/// Where the rows' scales begin in xq (a float for 32 values); before them the codes, K bytes a row.
-inline size_t prompt_scales_at(int64_t rows, int K) { return (size_t(rows) * size_t(K) + 63) / 64 * 64; }
-/// Matrix m = W + at[m] (n_out x K) times rows bounds[m] .. bounds[m + 1] of xq, into Y + row * ldy.
+/// The input that place i of a block of 32 in xq holds.  An XMX instruction multiplies pairs of neighbours, and MXFP4's
+/// codes 16 bits apart become its pairs without a shuffle: inputs k and k + 2, then those 16 further on.
+inline size_t prompt_place(size_t i) { return i / 8 * 4 + (i >> 2 & 1) + (i >> 1 & 1) * 16 + (i & 1) * 2; }
+/// Matrix m = W + at[m] (n_out x K, n_out a multiple of 32) times rows bounds[m] .. bounds[m + 1] of xq, into Y + row * ldy.
 void mxfp4_grouped(sycl::queue& q, const void* W, const int64_t* at, int n_out, int K, int n_mats, const void* xq,
                    const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy);
 
