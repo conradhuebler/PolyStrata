@@ -1499,6 +1499,10 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
         }
         return;
     }
+    // The attention caches' pages beyond the last request's reach were given back by trim_kv(): map them again before
+    // the rows are copied in (every other engine does this in load_card_rows), or cudaMemcpy fails with "invalid
+    // argument" on a long conversation restored after a few short requests.
+    cover(first + n);
     const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
     const size_t idx_all = (size_t) count * idx_row;
