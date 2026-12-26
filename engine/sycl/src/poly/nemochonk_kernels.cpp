@@ -5,8 +5,7 @@
 //   - a sub-group's sum is reduce_over_group(), so the last bits of a sum are not CUDA's;
 //   - the prompt's experts run on the XMX engines (Mmq::mul_at(), mmvq.cpp), whose input is the rows as halves: the
 //     activations are not rounded to 8 bits on the way.  i8_quantize_q8() and sqrelu_i8_quantize_q8() write that form.
-//     On Battlemage MXFP4 experts have a faster kernel (xe2::mxfp4_grouped()), whose rows are rounded to 8 bits as
-//     CUDA's and as a decoded token's are;
+//     On Battlemage MXFP4 experts have a faster kernel (xe2::mxfp4_grouped()), which reads halves in an order of its own;
 //   - idx_topk() stands for idx_select(): the same keys, in the order of their positions and not of their scores (the
 //     attention sums over them), without the ranking of every key against every other.
 #include "attend_xe2.hpp"
@@ -880,32 +879,29 @@ void attend(const float* qx, const uint16_t* k_cache, const uint16_t* v_cache, c
     else throw std::runtime_error("nemochonk attend: head_dim is not 32, 64, 128 or 256");
 }
 
-// ---- a prompt batch's experts: the rows as halves, what Mmq::mul_at() reads, or in 8 bits for xe2::mxfp4_grouped()
+// ---- a prompt batch's experts: the rows as halves, what Mmq::mul_at() reads, or in the order of xe2::mxfp4_grouped()
 
 namespace {
-// value(r, i) of rows x K into xq as xe2::mxfp4_grouped() reads it; the 32 lanes hold one block
-template <class V> void prompt_codes(int rows, int K, void* xq, void* stream, V value) {
-    auto* codes = static_cast<int8_t*>(xq);
-    auto* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(xq) + kernels::xe2::prompt_scales_at(rows, K));
-    q(stream).parallel_for(sycl::nd_range<1>(size_t(rows) * K, 256), [=](sycl::nd_item<1> it) STRATA_SG32 {
-        const size_t at = it.get_global_id(0);
-        const float v = value(at / K, at % K), d = sg_max(sycl::fabs(v)) / 127.0f;
-        codes[at] = d > 0.0f ? int8_t(sycl::clamp(sycl::round(v / d), -127.0f, 127.0f)) : int8_t(0);
-        if (at % 32 == 0) scales[at / 32] = d;
+// value(r, i) of rows x K into xq as xe2::mxfp4_grouped() reads it
+template <class V> void prompt_halves(int rows, int K, void* xq, void* stream, V value) {
+    auto* y = static_cast<sycl::half*>(xq);
+    q(stream).parallel_for(sycl::range<1>(size_t(rows) * K), [=](sycl::id<1> id) {
+        const size_t at = id[0], i = at % K;
+        y[at] = sycl::half(sycl::clamp(value(at / K, i / 32 * 32 + kernels::xe2::prompt_place(i % 32)), -kHalfMax, kHalfMax));
     });
 }
 }  // namespace
 
 void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, int K, void* xq, void* stream) {
     if (rows > 0 && kernels::xe2::prompt_rows(q(stream).q, K, xq))
-        return prompt_codes(rows, K, xq, stream, [=](size_t r, size_t i) { return x[(ids ? size_t(ids[r]) : r) * ld + i]; });
+        return prompt_halves(rows, K, xq, stream, [=](size_t r, size_t i) { return x[(ids ? size_t(ids[r]) : r) * ld + i]; });
     Mmq::quantize(x, ids, xq, 39, K, ld, rows, stream);
 }
 
 void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limit, void* stream) {
     if (rows <= 0) return;
     if (kernels::xe2::prompt_rows(q(stream).q, K, xq))
-        return prompt_codes(rows, K, xq, stream, [=](size_t r, size_t i) { return sqrelu(x[r * K + i], limit); });
+        return prompt_halves(rows, K, xq, stream, [=](size_t r, size_t i) { return sqrelu(x[r * K + i], limit); });
     auto* y = reinterpret_cast<sycl::half*>(static_cast<uint8_t*>(xq) + mmq_halves_at(rows, K));
     q(stream).parallel_for(sycl::range<1>(size_t(rows) * K),
                            [=](sycl::id<1> i) { y[i] = sycl::half(sycl::fmin(sqrelu(x[i], limit), kHalfMax)); });
@@ -936,8 +932,8 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy,
                         void* stream, const int32_t* from, const int64_t* at) {
     if (from || !poly::Mmq::fits(ty, n_out, K)) return false;
-    if (xe2::prompt_rows(sycl_dev::q(stream).q, K, xq)) {   // as the rows' writers asked: xq holds 8-bit rows
-        if (ty != 39 || !at || ids || n_out % 16) return false;
+    if (xe2::prompt_rows(sycl_dev::q(stream).q, K, xq)) {   // as the rows' writers asked: xq holds its halves
+        if (ty != 39 || !at || ids || n_out % 32) return false;
         xe2::mxfp4_grouped(sycl_dev::q(stream).q, W, at, n_out, K, n_mats, xq, bounds, total_rows, max_rows, Y, ldy);
         return true;
     }
