@@ -2127,11 +2127,18 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n, bool shared_done) {
             const float* pos_w = (const float*) (ch + gqa_off_pos_w_);
             const void* wbase = (const void*) pc.base;
             nemochonk::i8_quantize_q8(X.latent_in, rtok, latent_, pc.rows, latent_, X.gqa_xq_in, X.st);
-            if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, X.gqa_xq_in,
-                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, X.gqa_hid, n_ff_expert_,
-                                             X.st, nullptr, at_up))
-                throw std::runtime_error("nemochonk: grouped prompt up failed");
-            nemochonk::sqrelu_i8_quantize_q8(X.gqa_hid, pc.rows, n_ff_expert_, X.gqa_xq_hid, 16.0f, X.st);
+            bool activated = false;
+#if defined(STRATA_GPU_SYCL)
+            activated = kernels::gemm_iq_i8_grouped_sqrelu((int) L.gu_type, wbase, n_ff_expert_, latent_, X.gqa_xq_in, pc.rows, bounds,
+                                                           pc.mats, pc.max_rows, X.gqa_xq_hid, 16.0f, X.st, at_up);
+#endif
+            if (!activated) {
+                if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, X.gqa_xq_in,
+                                                 pc.rows, bounds, pc.mats, pc.max_rows, nullptr, X.gqa_hid, n_ff_expert_,
+                                                 X.st, nullptr, at_up))
+                    throw std::runtime_error("nemochonk: grouped prompt up failed");
+                nemochonk::sqrelu_i8_quantize_q8(X.gqa_hid, pc.rows, n_ff_expert_, X.gqa_xq_hid, 16.0f, X.st);
+            }
             if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, X.gqa_xq_hid,
                                              pc.rows, bounds, pc.mats, pc.max_rows, nullptr, X.gqa_delta, latent_, X.st,
                                              nullptr, at_down))

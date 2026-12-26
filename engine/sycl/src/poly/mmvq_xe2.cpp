@@ -317,7 +317,23 @@ struct GroupedArgs {
     float* y;
     int64_t ldy;
     int rows, groups, passes;
+    half* act;   // not null: y's squared ReLU goes here, rows x n_out in prompt_place()'s order, and not y
+    float limit;
 };
+// a block of 32 values as halves in prompt_place()'s order
+XE_AI inline simd<half, 32> placed(simd<float, 32> y) {
+    simd<half, 32> h = y, o;
+    unroll<8>([&](auto i) XE_AI {
+        constexpr int I = decltype(i)::value;
+        o.template select<4, 8>(I) = h.template select<4, 4>(int(prompt_place(I)));
+    });
+    return o;
+}
+XE_AI inline simd<float, 32> sqrelu32(simd<float, 32> x, float limit) {   // (limit tanh(max(x, 0) / limit))^2
+    simd<float, 32> e = es::exp(simd<float, 32>(es::max<float>(x, simd<float, 32>(0.0f)) * (2.0f / limit)));
+    simd<float, 32> z = (1.0f - 2.0f * simd<float, 32>(es::inv(simd<float, 32>(e + 1.0f)))) * limit;
+    return z * z;
+}
 template <int NB> struct GroupedKernel {
     static constexpr int ROW = NB * 17, K = NB * 32;
     GroupedArgs a;
@@ -385,6 +401,19 @@ template <int NB> struct GroupedKernel {
             });
         }
         acc *= float(1 << kMxShift);
+        if (a.act) {
+            static_assert(RM == 2);
+            unroll<RX * 8>([&](auto t) XE_AI {
+                constexpr int at = 128 * RM * (decltype(t)::value / 8) + 16 * (decltype(t)::value % 8);
+                const int r = lo + t;
+                if (r >= hi) return;
+                simd<float, 32> y;
+                y.template select<16, 1>(0) = acc.template select<16, 1>(at);
+                y.template select<16, 1>(16) = acc.template select<16, 1>(at + 128);
+                es::block_store<half, 32>(a.act + size_t(r) * a.ldy + r0, placed(sqrelu32(y, a.limit)), es::properties{es::alignment<64>});
+            });
+            return;
+        }
         unroll<RX * 8>([&](auto t) XE_AI {
             const int r = lo + t;
             if (r < hi) unroll<RM>([&](auto g) XE_AI {
@@ -405,6 +434,48 @@ template <int NB> struct GroupedKernel {
         else if (left > 16) take<4, RM>(m, r0, lo, hi);
         else if (left > 8) take<2, RM>(m, r0, lo, hi);
         else take<1, RM>(m, r0, lo, hi);
+    }
+};
+
+struct PlaceKernel {   // a thread a row of 768 values
+    const float* x;
+    const int32_t* ids;
+    int64_t ld;
+    half* y;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int r = int(it.get_global_id(0));
+        const float* p = x + size_t(ids ? es::block_load<int, 1>(ids + r)[0] : r) * ld;
+        unroll<6>([&](auto i) XE_AI {
+            simd<float, 128> v = es::block_load<float, 128>(p + 128 * i, es::properties{es::alignment<8>});
+            v = es::max<float>(es::min<float>(v, simd<float, 128>(65504.0f)), simd<float, 128>(-65504.0f));
+            simd<half, 128> o;
+            unroll<4>([&](auto b) XE_AI { o.template select<32, 1>(32 * b) = placed(v.template select<32, 1>(32 * b)); });
+            es::block_store<half, 128>(y + size_t(r) * 768 + 128 * i, o, es::properties{es::alignment<64>});
+        });
+    }
+};
+struct ReduceKernel {   // a thread 256 of a token's 768 values
+    const float* delta;
+    const int32_t *off, *idx;
+    const float* w;
+    float* out;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int id = int(it.get_global_id(0)), t = id / 3, at = id % 3 * 256;
+        simd<int, 2> be = es::block_load<int, 2>(off + t, es::properties{es::alignment<4>});
+        const int b = be[0], e = be[1];
+        if (b >= e) return;
+        float* o = out + size_t(t) * 768 + at;
+        simd<float, 256> s;
+        unroll<2>([&](auto h) XE_AI { s.template select<128, 1>(128 * h) = es::block_load<float, 128>(o + 128 * h, es::properties{es::alignment<8>}); });
+        for (int i = b; i < e; ++i) {
+            const float* d = delta + size_t(es::block_load<int, 1>(idx + i)[0]) * 768 + at;
+            const float f = es::block_load<float, 1>(w + i)[0];
+            unroll<2>([&](auto h) XE_AI {
+                simd<float, 128> v = es::block_load<float, 128>(d + 128 * h, es::properties{es::alignment<8>});
+                s.template select<128, 1>(128 * h) += v * f;
+            });
+        }
+        unroll<2>([&](auto h) XE_AI { es::block_store<float, 128>(o + 128 * h, simd<float, 128>(s.template select<128, 1>(128 * h)), es::properties{es::alignment<8>}); });
     }
 };
 
@@ -1025,15 +1096,27 @@ bool prompt_rows(sycl::queue& q, int K, const void* xq) {
 }
 
 void mxfp4_grouped(sycl::queue& q, const void* W, const int64_t* at, int n_out, int K, int n_mats, const void* xq,
-                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy) {
+                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy, void* act, float limit) {
     if (n_mats < 1 || max_rows < 1) return;
     const int per = 8 * kPromptChunks;
     const GroupedArgs a{static_cast<const uint8_t*>(W), at, bounds, static_cast<const half*>(xq), Y, ldy, int(total_rows),
-                        n_out / (16 * kPromptMats), (max_rows + per - 1) / per};
+                        n_out / (16 * kPromptMats), (max_rows + per - 1) / per, static_cast<half*>(act), limit};
     const sycl::nd_range<2> r({size_t(n_mats), size_t(a.groups * a.passes + WG - 1) / WG * WG}, {1, WG});
     const sycl::ext::oneapi::experimental::properties big{sycl::ext::intel::experimental::grf_size<256>};
     if (K == 768) q.parallel_for(r, big, [k = GroupedKernel<24>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
     else q.parallel_for(r, big, [k = GroupedKernel<128>{a}](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { k(it); });
+}
+
+bool prompt_place_rows(sycl::queue& q, const float* x, const int32_t* ids, int64_t ld, int rows, int K, void* xq) {
+    if (K != 768 || ld % 2 || !aligned(x, 8)) return false;
+    q.parallel_for(sycl::nd_range<1>(rows, 1), [k = PlaceKernel{x, ids, ld, static_cast<half*>(xq)}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
+bool prompt_reduce(sycl::queue& q, const float* delta, const int32_t* off, const int32_t* idx, const float* w, int n_tokens, int latent, float* out) {
+    if (!prompt_on() || latent != 768 || !aligned(delta, 8) || !aligned(out, 8) || !card_ok(q)) return false;
+    q.parallel_for(sycl::nd_range<1>(size_t(n_tokens) * 3, 3), [k = ReduceKernel{delta, off, idx, w, out}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
 }
 
 }  // namespace strata::kernels::xe2

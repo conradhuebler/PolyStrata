@@ -35223,7 +35223,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2151,
+     "line": 2158,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66608,7 +66608,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/nemochonk_kernels.cpp",
-     "line": 409,
+     "line": 408,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66630,6 +66630,39 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "=2: a prompt batch's gdp_recurrence() with two state columns a sub-group, as before (the same bits; 12,000-token prompt on two B70: 4,220 -> 4,440 tok/s with one).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_GDP_ESIMD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/attend_xe2.cpp",
+     "line": 1326,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "=0: NemoChonk's GDP recurrence over a prompt batch a column a sub-group as before (2,048 tokens on one B70: 4,435 -> 890 us with it on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67035,11 +67068,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "7888db57fe",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7888db57fe",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "=0: NemoChonk's scores of the keys its attention may choose, for a prompt batch, a key a lane as before (128 tokens over 120,000 keys on one B70: 4,680 -> 473 us with it on).",
@@ -68581,11 +68614,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "7888db57fe",
+   "first_date": "2026-12-25",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "7888db57fe",
+   "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "=0: NemoChonk's choice of keys a score a lane as before (over 120,000 keys on one B70, one token and 128: 245 and 861 us -> 96 and 385 with it on).",
@@ -68666,7 +68699,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq_xe2.cpp",
-     "line": 812,
+     "line": 893,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68699,7 +68732,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/poly/mmvq_xe2.cpp",
-     "line": 1007,
+     "line": 1088,
      "backend": "sycl",
      "fn": "getenv"
     }
