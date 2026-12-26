@@ -153,3 +153,12 @@ void idx_topk(const float* score, int score_stride, int32_t* sel, int sel_stride
 #endif
 
 }  // namespace strata::poly::nemochonk
+
+#if defined(STRATA_GPU_SYCL)
+namespace strata::kernels {
+/// gemm_iq_i8_grouped() and poly::nemochonk::sqrelu_i8_quantize_q8() of its rows in one launch: xq_out is the next
+/// grouped product's input.  False: not this shape or card, nothing launched.
+bool gemm_iq_i8_grouped_sqrelu(int ty, const void* W, int n_out, int K, const void* xq, int64_t total_rows, const int32_t* bounds,
+                               int n_mats, int max_rows, void* xq_out, float limit, void* stream, const int64_t* at);
+}  // namespace strata::kernels
+#endif

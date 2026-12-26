@@ -43,4 +43,10 @@ bool idx_score(sycl::queue& q, const float* qx, const float* w, const uint16_t* 
 // NemoChonk's idx_topk() in ESIMD, the same keys; false if the caller must do it.
 bool idx_topk(sycl::queue& q, const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, long long pos, int rows);
 
+// NemoChonk's gdp_recurrence() of a prompt batch in ESIMD, two columns of a head's state a thread; false if the caller
+// must do it.
+bool gdp_batch(sycl::queue& q, const float* qn, const float* kn, const float* vv, const float* alpha, const float* beta, const float* dt,
+               const float* ssm_a, float* s, float* out, int rows, int heads, int dim, int v_dim, int r, float* snap, size_t snap_stride,
+               unsigned snaps);
+
 }  // namespace strata::poly::xe2

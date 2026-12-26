@@ -148,8 +148,8 @@ void streams3() {
 }
 
 void gdp() {
-    const int H = 24, D = 128, V = 128, R = 3;
-    for (int rows : {1, 7, 40}) {
+    const int H = 24, D = 128, R = 3;
+    for (const auto& [rows, V] : std::vector<std::pair<int, int>>{{1, 128}, {7, 128}, {40, 128}, {40, 64}, {33, 64}}) {   // the model's: 64
         auto q = rnd(size_t(rows) * H * D, 0.1f), k = rnd(size_t(rows) * R * H * D, 0.1f), v = rnd(size_t(rows) * R * H * V), al = rnd(size_t(rows) * H),
              be = rnd(size_t(rows) * R * H), dt = rnd(H), a = rnd(H), s = rnd(size_t(H) * V * D);
         for (float& x : a) x = -std::fabs(x) * 0.1f;
@@ -161,7 +161,8 @@ void gdp() {
             for (int t = 0; t < rows; t += 20)
                 nc::gdp_recurrence(dq.p + size_t(t) * H * D, dk.p + size_t(t) * R * H * D, dv.p + size_t(t) * R * H * V, dal.p + size_t(t) * H,
                                    dbe.p + size_t(t) * R * H, ddt.p, da.p, s2.p, o2.p + size_t(t) * H * V, 20, H, D, V, R, 0, nullptr);
-            same("gdp_recurrence batch bits", o.host() == o2.host() && ds.host() == s2.host());
+            near("gdp_recurrence batch", o.host(), o2.host(), 1e-5);
+            near("gdp_recurrence batch state", ds.host(), s2.host(), 1e-5);
         }
         std::vector<float> want(size_t(rows) * H * V), snap;
         for (int t = 0; t < rows; ++t) {
@@ -201,6 +202,7 @@ void gdp() {
         near("gdp_gate_norm", y.host(), gn, 1e-5);
         near("gdp_gate_norm q8", un81(yq.host()), gn, 1e-2);
     }
+    const int V = 128;
     // the convolution of a token and the norms of q and k
     const int qc = H * D, kc = R * H * D, vc = R * H * V;
     const auto x = rnd(qc + kc + vc), st = rnd(3 * x.size()), w = rnd(4 * x.size());
@@ -434,6 +436,24 @@ void experts() {
                         want[size_t(r) * out + i] = float(s);
                     }
             near(esimd ? act ? "experts ESIMD, squared ReLU" : "experts ESIMD" : act ? "experts, squared ReLU" : "experts", y.host(), want, 1e-3);
+            if (esimd && !act && in == L) {   // the product with its activation in one, and rows by ids
+                Dv<uint8_t> two(strata::poly::Mmq::q8_bytes(rows, out)), one(strata::poly::Mmq::q8_bytes(rows, out));
+                nc::sqrelu_i8_quantize_q8(y.p, rows, out, two.p, 16.0f, nullptr);
+                if (strata::kernels::gemm_iq_i8_grouped_sqrelu(39, dw.p, out, in, xq.p, rows, db.p, n_mats, 33, one.p, 16.0f, nullptr, da.p)) {
+                    const auto a = one.host(), b = two.host();
+                    std::vector<float> fa(size_t(rows) * out), fb(fa.size());
+                    for (size_t i = 0; i < fa.size(); ++i) {
+                        fa[i] = unhalf(reinterpret_cast<const uint16_t*>(a.data())[i]), fb[i] = unhalf(reinterpret_cast<const uint16_t*>(b.data())[i]);
+                    }
+                    near("experts ESIMD, the activation in the product", fa, fb, 1e-3);
+                    Dv<int32_t> pick(ids);
+                    nc::i8_quantize_q8(dx.p, pick.p, in, int(ids.size()), in, two.p, nullptr);
+                    const auto c = two.host(), all = xq.host();
+                    bool ok = true;
+                    for (size_t i = 0; i < ids.size(); ++i) ok = ok && !std::memcmp(&c[i * in * 2], &all[size_t(ids[i]) * in * 2], size_t(in) * 2);
+                    same("experts ESIMD, rows by ids", ok);
+                }
+            }
         }
         strata::kernels::xe2::prompt_on() = had;
     }

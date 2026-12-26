@@ -1211,4 +1211,144 @@ bool idx_topk(sycl::queue& q, const float* score, int score_stride, int32_t* sel
     return true;
 }
 
+namespace {
+// NemoChonk's GDP recurrence over a prompt batch: a thread keeps COLS columns of a head's state in registers, so that a
+// step's key is loaded once for them and not once a column.  A token's operands come in while the one before it is
+// computed, and the gates, a few bytes a token that each waited for memory, 16 tokens at a time.
+struct GdpArgs {
+    const float *qn, *kn, *vv, *alpha, *beta, *dt, *ssm_a;
+    float *s, *out;
+    int rows, heads;
+    float* snap;
+    size_t snap_stride;
+    unsigned snaps;
+};
+template <int V, int COLS, int AHEAD> struct GdpKernel {   // V columns a head
+    static constexpr int D = 128, R = 3;
+    GdpArgs a;
+    static XE_AI simd<float, COLS> dots(simd<float, D * COLS>& c, simd<float, D>& k) {
+        simd<float, 16 * COLS> p;
+        unroll<COLS>([&](auto j) XE_AI { p.template select<16, 1>(16 * j) = c.template select<16, 1>(D * j) * k.template select<16, 1>(0); });
+        unroll<D / 16 - 1>([&](auto i) XE_AI {
+            unroll<COLS>([&](auto j) XE_AI {
+                constexpr int at = 16 * (decltype(i)::value + 1);
+                p.template select<16, 1>(16 * j) = fmadd<16>(c.template select<16, 1>(D * j + at), k.template select<16, 1>(at), p.template select<16, 1>(16 * j));
+            });
+        });
+        return sums<COLS>(p);
+    }
+    struct Token {   // a token's operands
+        simd<float, D * R> k;
+        simd<float, D> q;
+        simd<float, COLS * R> v;
+    };
+    struct Gates {   // of 16 tokens
+        simd<float, 16> decay;
+        simd<float, 16 * R> g;
+    };
+    XE_AI void gates(Gates& x, int t, int h, float dt, float ah) const {
+        simd<uint32_t, 16> at = es::min<uint32_t>(simd<uint32_t, 16>(0, 1) + uint32_t(t), simd<uint32_t, 16>(a.rows - 1));
+        simd<float, 16> al = es::gather<float, 16>(a.alpha + h, simd<uint32_t, 16>(at * uint32_t(a.heads * 4)));
+        al += dt;
+        simd<float, 16> sp = es::log(simd<float, 16>(es::exp(al) + 1.0f));   // softplus
+        sp.merge(al, al > 20.0f);
+        x.decay = es::exp(simd<float, 16>(sp * ah));
+        unroll<R>([&](auto u) XE_AI {
+            simd<float, 16> b = es::gather<float, 16>(a.beta + u * a.heads + h, simd<uint32_t, 16>(at * uint32_t(R * a.heads * 4)));
+            x.g.template select<16, 1>(16 * u) = es::inv(simd<float, 16>(es::exp(simd<float, 16>(-b)) + 1.0f));
+        });
+    }
+    struct At {   // where a token's operands lie: moved on by a token at a time, without a product of 64 bits a load
+        const float *k, *q, *v;
+    };
+    XE_AI void next(At& p) const { p.k += a.heads * (D * R), p.q += a.heads * D, p.v += a.heads * (V * R); }
+    XE_AI void load(Token& x, const At& p) const {
+        const int kr = a.heads * D, vr = a.heads * V;
+        const float *k = p.k, *v = p.v;
+        unroll<R>([&](auto u) XE_AI {
+            x.k.template select<D, 1>(D * u) = load_row<D>(k);
+            x.v.template select<COLS, 1>(COLS * u) = es::block_load<float, COLS>(v, es::properties{es::alignment<4>});
+            k += kr, v += vr;
+        });
+        x.q = load_row<D>(p.q);
+    }
+    XE_AI void ahead(const At& p) const {
+        const int kr = a.heads * D, vr = a.heads * V;
+        const float *k = p.k, *v = p.v;
+        unroll<R>([&](auto u) XE_AI {
+            fetch<64>(k), fetch<64>(k + 64), fetch<1>(v);
+            k += kr, v += vr;
+        });
+        fetch<64>(p.q), fetch<64>(p.q + 64);
+    }
+    XE_AI void step(simd<float, D * COLS>& c, Token& x, Gates& gt, int t, size_t va, float* out, int& kept) const {
+        const float decay = gt.decay[t & 15];
+        simd<float, R> g = gt.g.template select<R, 16>(t & 15);
+        c *= decay;
+        unroll<R>([&](auto u) XE_AI {
+            simd<float, D> k = x.k.template select<D, 1>(D * u);
+            simd<float, COLS> d = (x.v.template select<COLS, 1>(COLS * u) - dots(c, k)) * float(g[u]);
+            unroll<D / 32>([&](auto i) XE_AI {
+                unroll<COLS>([&](auto j) XE_AI {
+                    c.template select<32, 1>(D * j + 32 * i) += k.template select<32, 1>(32 * i) * d.template replicate_w<32, 1>(j);
+                });
+            });
+        });
+        simd<float, COLS> o = dots(c, x.q);
+        es::block_store<float, COLS>(out, o, es::properties{es::alignment<4>});
+        if (a.snap && t < 32 && (a.snaps >> t & 1u)) {
+            float* m = a.snap + size_t(kept++) * a.snap_stride + va * D;
+            unroll<COLS>([&](auto j) XE_AI { es::block_store<float, D>(m + D * j, simd<float, D>(c.template select<D, 1>(D * j)), es::properties{es::alignment<8>}); });
+        }
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_FUNCTION {
+        const int id = int(it.get_global_id(0)), h = id / (V / COLS), j0 = id % (V / COLS) * COLS;
+        const size_t ka = size_t(h) * D, va = size_t(h) * V + j0;
+        simd<float, D * COLS> c;
+        unroll<COLS>([&](auto j) XE_AI { c.template select<D, 1>(D * j) = load_row<D>(a.s + (va + j) * D); });
+        const float dt = es::block_load<float, 1>(a.dt + h)[0], ah = es::block_load<float, 1>(a.ssm_a + h)[0];
+        int kept = 0;
+        Token x, y;
+        Gates gt;
+        At p{a.kn + ka, a.qn + ka, a.vv + va}, f = p;   // the next token to load, to ask for
+        float* out = a.out + va;
+        next(f);
+        for (int t = 1; t < AHEAD && t < a.rows; ++t) ahead(f), next(f);
+        load(x, p), next(p);
+        for (int t = 0; t < a.rows; t += 2) {   // token t + 1's operands come in while t's are used, and so on
+            if (t + AHEAD < a.rows) ahead(f), next(f);
+            if (t + AHEAD + 1 < a.rows) ahead(f), next(f);
+            if (t % 16 == 0) gates(gt, t, h, dt, ah);
+            const bool two = t + 1 < a.rows;
+            if (two) load(y, p), next(p);
+            step(c, x, gt, t, va, out, kept), out += a.heads * V;
+            if (!two) break;
+            if (t + 2 < a.rows) load(x, p), next(p);
+            step(c, y, gt, t + 1, va, out, kept), out += a.heads * V;
+        }
+        unroll<COLS>([&](auto j) XE_AI { es::block_store<float, D>(a.s + (va + j) * D, simd<float, D>(c.template select<D, 1>(D * j)), es::properties{es::alignment<8>}); });
+    }
+};
+}  // namespace
+
+bool gdp_batch(sycl::queue& q, const float* qn, const float* kn, const float* vv, const float* alpha, const float* beta, const float* dt,
+               const float* ssm_a, float* s, float* out, int rows, int heads, int dim, int v_dim, int r, float* snap, size_t snap_stride,
+               unsigned snaps) {
+    static const bool on = [] {   // STRATA_SYCL_GDP_ESIMD=0: a column a sub-group
+        const char* v = std::getenv("STRATA_SYCL_GDP_ESIMD");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || rows < 1 || heads < 1 || dim != 128 || (v_dim != 64 && v_dim != 128) || r != 3 || !aligned(qn, 8) || !aligned(kn, 8) ||
+        !aligned(s, 8) || (snap && (!aligned(snap, 8) || snap_stride % 2)) ||
+        poly::xe::detect_intel_gen(q.get_device()) != poly::xe_caps::IntelGpuGen::Battlemage)
+        return false;
+    constexpr int COLS = 2;   // three threads an execution unit for 24 heads of 64 columns
+    const GdpArgs a{qn, kn, vv, alpha, beta, dt, ssm_a, s, out, rows, heads, snap, snap_stride, snaps};
+    const sycl::nd_range<1> n(size_t(heads) * v_dim / COLS, 4);
+    const sycl::ext::oneapi::experimental::properties big{sycl::ext::intel::experimental::grf_size<256>};
+    if (v_dim == 64) q.parallel_for(n, big, [k = GdpKernel<64, COLS, 2>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    else q.parallel_for(n, big, [k = GdpKernel<128, COLS, 2>{a}](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { k(it); });
+    return true;
+}
+
 }  // namespace strata::poly::xe2

@@ -408,6 +408,9 @@ void gdp_launch(const float* qn, const float* kn, const float* vv, const float* 
         const char* v = std::getenv("STRATA_SYCL_GDP_COLS");
         return !(v && v[0] == '2');
     }();
+    if (rows >= 32 && xe2::gdp_batch(q(stream).q, qn, kn, vv, alpha, beta, dt, ssm_a, s, out, rows, heads, dim, v_dim, r, snap,
+                                     snap_stride, snaps))
+        return;
     if (one_on && rows >= 32) {
         launch(stream, grid(unsigned(heads * v_dim), 1, 1, 32), [=](const sycl::nd_item<3>& it) {
             const Cu c{it};
@@ -893,7 +896,9 @@ template <class V> void prompt_halves(int rows, int K, void* xq, void* stream, V
 }  // namespace
 
 void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, int K, void* xq, void* stream) {
-    if (rows > 0 && kernels::xe2::prompt_rows(q(stream).q, K, xq))
+    const bool placed = rows > 0 && kernels::xe2::prompt_rows(q(stream).q, K, xq);
+    if (placed && kernels::xe2::prompt_place_rows(q(stream).q, x, ids, ld, rows, K, xq)) return;
+    if (placed)
         return prompt_halves(rows, K, xq, stream, [=](size_t r, size_t i) { return x[(ids ? size_t(ids[r]) : r) * ld + i]; });
     Mmq::quantize(x, ids, xq, 39, K, ld, rows, stream);
 }
@@ -909,7 +914,7 @@ void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limi
 
 void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens, int latent,
                 float* out, void* stream) {
-    if (n_tokens <= 0) return;
+    if (n_tokens <= 0 || kernels::xe2::prompt_reduce(q(stream).q, delta, tok_off, idx, w, n_tokens, latent, out)) return;
     q(stream).parallel_for(sycl::range<2>(size_t(n_tokens), size_t(latent)), [=](sycl::id<2> id) {
         const int b = tok_off[id[0]], e = tok_off[id[0] + 1];
         if (b >= e) return;
@@ -940,6 +945,14 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
     poly::Mmq m;
     if (at) m.mul_at(W, at, ty, n_out, K, n_mats, xq, bounds, ids, total_rows, max_rows, Y, ldy, stream);
     else m.mul(W, ty, n_out, K, mat_bytes, n_mats, xq, bounds, ids, total_rows, max_rows, Y, ldy, stream);
+    return true;
+}
+
+bool gemm_iq_i8_grouped_sqrelu(int ty, const void* W, int n_out, int K, const void* xq, int64_t total_rows, const int32_t* bounds,
+                               int n_mats, int max_rows, void* xq_out, float limit, void* stream, const int64_t* at) {
+    sycl::queue& sq = sycl_dev::q(stream).q;
+    if (ty != 39 || !at || n_out % 32 || !xe2::prompt_rows(sq, K, xq) || !xe2::prompt_rows(sq, n_out, xq_out)) return false;
+    xe2::mxfp4_grouped(sq, W, at, n_out, K, n_mats, xq, bounds, total_rows, max_rows, nullptr, n_out, xq_out, limit);
     return true;
 }
 

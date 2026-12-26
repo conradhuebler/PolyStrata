@@ -75,6 +75,10 @@ bool prompt_rows(sycl::queue& q, int K, const void* xq);
 inline size_t prompt_place(size_t i) { return i / 8 * 4 + (i >> 2 & 1) + (i >> 1 & 1) * 16 + (i & 1) * 2; }
 /// Matrix m = W + at[m] (n_out x K, n_out a multiple of 32) times rows bounds[m] .. bounds[m + 1] of xq, into Y + row * ldy.
 void mxfp4_grouped(sycl::queue& q, const void* W, const int64_t* at, int n_out, int K, int n_mats, const void* xq,
-                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy);
+                   const int32_t* bounds, int64_t total_rows, int max_rows, float* Y, int64_t ldy, void* act = nullptr, float limit = 0);
+/// Its neighbours for 768 values a row, false if the caller must do it: rows ids[r] (null: r) of x into xq, and
+/// gqa_reduce().  With `act` mxfp4_grouped() writes no Y but its squared ReLU of `limit`, as the next product's xq.
+bool prompt_place_rows(sycl::queue& q, const float* x, const int32_t* ids, int64_t ld, int rows, int K, void* xq);
+bool prompt_reduce(sycl::queue& q, const float* delta, const int32_t* off, const int32_t* idx, const float* w, int n_tokens, int latent, float* out);
 
 }  // namespace strata::kernels::xe2
