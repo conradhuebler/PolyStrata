@@ -1784,9 +1784,21 @@ __global__ void __launch_bounds__(IDX_SELECT)
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
         __syncwarp();
-        for (int i = threadIdx.x; i < n_pool; i += blockDim.x) {
-            const uint32_t k = idx_key(s[i]);
-            if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
+        {   // four loads in flight a thread: a single block is bound by the reads' latency, not by the counting
+            int i = threadIdx.x;
+            const int bd = blockDim.x;
+            for (; i + 3 * bd < n_pool; i += 4 * bd) {
+                const float f0 = s[i], f1 = s[i + bd], f2 = s[i + 2 * bd], f3 = s[i + 3 * bd];
+                const uint32_t k0 = idx_key(f0), k1 = idx_key(f1), k2 = idx_key(f2), k3 = idx_key(f3);
+                if ((k0 & mask) == cut) atomicAdd(&hist[wid][(k0 >> shift) & 255], 1);
+                if ((k1 & mask) == cut) atomicAdd(&hist[wid][(k1 >> shift) & 255], 1);
+                if ((k2 & mask) == cut) atomicAdd(&hist[wid][(k2 >> shift) & 255], 1);
+                if ((k3 & mask) == cut) atomicAdd(&hist[wid][(k3 >> shift) & 255], 1);
+            }
+            for (; i < n_pool; i += bd) {
+                const uint32_t k = idx_key(s[i]);
+                if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
+            }
         }
         __syncthreads();
         if (threadIdx.x < 256) {
@@ -1795,11 +1807,36 @@ __global__ void __launch_bounds__(IDX_SELECT)
             hist[0][threadIdx.x] = t;   // a thread reads and writes its own column only
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int d = 255, above = 0;
-            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
-            pick[0] = d;
-            pick[1] = above;
+        if (threadIdx.x < WARP) {
+            // The highest bin d >= 1 whose count and those above it reach `want` (else 0), and the count above it:
+            // lane l holds bins 255-8l .. 248-8l, high to low, and the lanes' sums are scanned from the top.
+            int c[8], tot = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { c[j] = hist[0][255 - 8 * lane - j]; tot += c[j]; }
+            int incl = tot;
+#pragma unroll
+            for (int o = 1; o < WARP; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += y;
+            }
+            const int before = incl - tot;
+            int run = before, hit = -1, hit_above = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int b = 255 - 8 * lane - j;
+                if (hit < 0 && b >= 1 && run + c[j] >= want) { hit = b; hit_above = run; }
+                run += c[j];
+            }
+            const unsigned any = __ballot_sync(0xffffffffu, hit >= 0);
+            if (any) {
+                const int src = __ffs(int(any)) - 1;
+                const int d = __shfl_sync(0xffffffffu, hit, src), ab = __shfl_sync(0xffffffffu, hit_above, src);
+                if (lane == 0) { pick[0] = d; pick[1] = ab; }
+            } else {
+                // no bin from 255 down to 1 reaches `want`: the cut is bin 0, above it all the others
+                const int total_hi = __shfl_sync(0xffffffffu, incl, WARP - 1) - (lane == WARP - 1 ? 0 : 0);
+                if (lane == 0) { pick[0] = 0; pick[1] = total_hi - hist[0][0]; }
+            }
         }
         __syncthreads();
         cut |= uint32_t(pick[0]) << shift;
@@ -1815,10 +1852,19 @@ __global__ void __launch_bounds__(IDX_SELECT)
     const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
     const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
     int g = 0, e = 0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        g += k > cut;
-        e += k == cut;
+    {
+        int i = lo;
+        for (; i + 3 < hi; i += 4) {
+            const float f0 = s[i], f1 = s[i + 1], f2 = s[i + 2], f3 = s[i + 3];
+            const uint32_t k0 = idx_key(f0), k1 = idx_key(f1), k2 = idx_key(f2), k3 = idx_key(f3);
+            g += (k0 > cut) + (k1 > cut) + (k2 > cut) + (k3 > cut);
+            e += (k0 == cut) + (k1 == cut) + (k2 == cut) + (k3 == cut);
+        }
+        for (; i < hi; ++i) {
+            const uint32_t k = idx_key(s[i]);
+            g += k > cut;
+            e += k == cut;
+        }
     }
     int g_all, e_all;   // above and on the cut in all the threads
     const int g0 = block_before(g, part, &g_all);   // in the threads before this one
