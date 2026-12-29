@@ -37,6 +37,7 @@ BACKENDS = {
     "lfm2moe": "lfm2moe",
     "flint": "flint",
     "kolibri1": "kolibri1",
+    "bienenelfe1": "kolibri1",   # Bienenelfe-Mini: llama.cpp's name for the same engine
     "laguna": "laguna",
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)

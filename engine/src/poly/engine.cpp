@@ -11082,7 +11082,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const bool qwen4 = name == "qwen4exp";
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
+    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "bienenelfe1" && name != "flint" && name != "lfm2moe" &&
         name != "laguna" && name != "inkling2_loop" &&
         name != "inkling2" && name != "nemochonk")
         throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna, "
@@ -11271,7 +11271,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
-        if (name == "kolibri1") return std::make_unique<Kolibri1>();
+        // llama.cpp's name for the same class: Bienenelfe-Mini (Aleph Alpha), 50 layers, a sliding window, the shared expert
+        if (name == "kolibri1" || name == "bienenelfe1") return std::make_unique<Kolibri1>();
         if (inkling) return std::make_unique<Inkling2>();
         if (qwen4) return std::make_unique<Qwen4>();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)

@@ -26,6 +26,9 @@ constexpr size_t kQ8WorkRows = 2048;
 constexpr int64_t kGatingSigmoidLogitAdd = 5;
 // route_rows()'s gate for it, its own count of the gates.
 constexpr int kGateSigmoidLogitAdd = 3;
+// LLM_EXPERT_GATING_FUNC_TYPE_SIGMOID, which the files of llama.cpp's bienenelfe1 converter have: its graph adds the
+// selection bias to the scores itself and weighs by the sigmoid of the bare scores, so the same routing.
+constexpr int64_t kGatingSigmoid = 2;
 
 // A value a file gives once for the model or once a layer.
 int64_t of_layer(const MetaValue& v, int il) {
@@ -60,7 +63,8 @@ void Kolibri1::load_geometry() {
     gelu_ = false;
     need(n_moe_ == 0 && n_expert_ > 0 && n_ff_exp_ > 0 && n_ff_shexp_ > 0, "no routed experts");
     const MetaValue* gating = find("expert_gating_func");
-    need(gating && (int64_t) gating->u == kGatingSigmoidLogitAdd, "expert_gating_func is not 5 (sigmoid_logit_add)");
+    need(gating && ((int64_t) gating->u == kGatingSigmoidLogitAdd || (int64_t) gating->u == kGatingSigmoid),
+         "expert_gating_func is neither 5 (sigmoid_logit_add) nor 2 (sigmoid)");
     const MetaValue* shared = find("expert_shared_count");
     need(!shared || (int) shared->u == 1, "expert_shared_count is not 1");
     const MetaValue* wnorm = find("expert_weights_norm");
